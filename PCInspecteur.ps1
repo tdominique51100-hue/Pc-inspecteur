@@ -2871,8 +2871,8 @@ foreach ($gn in 'GridCompat', 'GridHealth', 'GridLogs', 'GridDrivers') {
 
 # ---------------------------------------------------------------- Mise à jour du logiciel
 # version.json (dans le dépôt GitHub) : { "version": "1.2", "sha256": "...", "notes": "..." }
-$UpdateBase = 'https://raw.githubusercontent.com/tdominique51100-hue/pc-inspecteur/main/'
-$UpdatePage = 'https://github.com/tdominique51100-hue/pc-inspecteur'
+$UpdateBase = 'https://raw.githubusercontent.com/tdominique51100-hue/Pc-inspecteur/main/'
+$UpdatePage = 'https://github.com/tdominique51100-hue/Pc-inspecteur'
 $script:UpdateInfo = $null
 
 function Start-UpdateCheck {
