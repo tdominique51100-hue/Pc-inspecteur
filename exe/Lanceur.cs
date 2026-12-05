@@ -93,27 +93,55 @@ static class Program
         Type tOpt = sma.GetType("System.Management.Automation.Runspaces.PSThreadOptions", true);
         Type tPs = sma.GetType("System.Management.Automation.PowerShell", true);
 
-        object iss = tIss.GetMethod("CreateDefault", Type.EmptyTypes).Invoke(null, null);
-        object rs = tRf.GetMethod("CreateRunspace", new Type[] { tIss }).Invoke(null, new object[] { iss });
-        Type tRs = rs.GetType();
-        tRs.GetProperty("ThreadOptions").SetValue(rs, Enum.Parse(tOpt, "UseCurrentThread"), null);
-        tRs.GetProperty("ApartmentState").SetValue(rs, System.Threading.ApartmentState.STA, null);
-        tRs.GetMethod("Open", Type.EmptyTypes).Invoke(rs, null);
+        Type tRs = sma.GetType("System.Management.Automation.Runspaces.Runspace", true);
+
+        object iss = Method(tIss, "CreateDefault").Invoke(null, null);
+        object rs = Method(tRf, "CreateRunspace", tIss).Invoke(null, new object[] { iss });
+        Property(tRs, "ThreadOptions").SetValue(rs, Enum.Parse(tOpt, "UseCurrentThread"), null);
+        Property(tRs, "ApartmentState").SetValue(rs, System.Threading.ApartmentState.STA, null);
+        Method(tRs, "Open").Invoke(rs, null);
         try
         {
-            object ps = tPs.GetMethod("Create", Type.EmptyTypes).Invoke(null, null);
-            tPs.GetProperty("Runspace").SetValue(ps, rs, null);
-            MethodInfo addParam = tPs.GetMethod("AddParameter", new Type[] { typeof(string), typeof(object) });
-            tPs.GetMethod("AddScript", new Type[] { typeof(string) }).Invoke(ps, new object[] { code });
+            object ps = Method(tPs, "Create").Invoke(null, null);
+            Property(tPs, "Runspace").SetValue(ps, rs, null);
+            MethodInfo addParam = Method(tPs, "AddParameter", typeof(string), typeof(object));
+            Method(tPs, "AddScript", typeof(string)).Invoke(ps, new object[] { code });
             addParam.Invoke(ps, new object[] { "AppDir", appDir });
             addParam.Invoke(ps, new object[] { "DataDir", dataDir });
             if (noElevate) addParam.Invoke(ps, new object[] { "NoElevate", true });
-            tPs.GetMethod("Invoke", Type.EmptyTypes).Invoke(ps, null);
+            Method(tPs, "Invoke").Invoke(ps, null);
         }
         finally
         {
-            try { tRs.GetMethod("Close", Type.EmptyTypes).Invoke(rs, null); } catch (Exception) { }
+            try { Method(tRs, "Close").Invoke(rs, null); } catch (Exception) { }
         }
+    }
+
+    // Méthode publique non générique dont les paramètres correspondent exactement (évite les « correspondances ambiguës »,
+    // par exemple Invoke() et Invoke<T>()).
+    static MethodInfo Method(Type t, string name, params Type[] parameters)
+    {
+        foreach (MethodInfo m in t.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static))
+        {
+            if (m.Name != name || m.IsGenericMethodDefinition) continue;
+            ParameterInfo[] ps = m.GetParameters();
+            if (ps.Length != parameters.Length) continue;
+            bool ok = true;
+            for (int i = 0; i < ps.Length; i++) if (ps[i].ParameterType != parameters[i]) { ok = false; break; }
+            if (ok) return m;
+        }
+        throw new MissingMethodException(t.FullName, name);
+    }
+
+    // Propriété publique, en partant du type le plus dérivé (évite l'ambiguïté des propriétés redéclarées).
+    static PropertyInfo Property(Type t, string name)
+    {
+        for (Type x = t; x != null; x = x.BaseType)
+        {
+            PropertyInfo p = x.GetProperty(name, BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+            if (p != null) return p;
+        }
+        throw new MissingMemberException(t.FullName, name);
     }
 
     // Dossier caché « PC Inspecteur - données » à côté de l'exe ; null si l'emplacement est en lecture seule.
