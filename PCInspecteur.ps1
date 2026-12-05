@@ -185,6 +185,7 @@ function Get-Inventory {
         if (-not $vram -and $v.AdapterRAM) { $vram = [double][uint32]$v.AdapterRAM }
         [pscustomobject]@{
             Name          = $v.Name
+            PnpId         = $v.PNPDeviceID
             DriverVersion = $v.DriverVersion
             DriverDate    = $v.DriverDate
             Vram          = $vram
@@ -976,7 +977,7 @@ function Get-DriverReport {
         $sev = if ($p.ConfigManagerErrorCode -eq 22) { 'Info' } else { 'Critique' }
         [void]$rows.Add([pscustomobject]@{ Icone = $SevIcon[$sev]; Gravite = $sev
             Peripherique = $(if ($p.Name) { $p.Name } else { $p.DeviceID }); Classe = $p.PNPClass; Fournisseur = $p.Manufacturer
-            Version = ''; Date = ''; Remarque = "$(Get-DeviceErrorText $p.ConfigManagerErrorCode) - $(Get-DeviceErrorFix $p.ConfigManagerErrorCode)" })
+            Version = ''; Date = ''; DeviceId = $p.DeviceID; Code = [int]$p.ConfigManagerErrorCode; Remarque = "$(Get-DeviceErrorText $p.ConfigManagerErrorCode) - $(Get-DeviceErrorFix $p.ConfigManagerErrorCode)" })
     }
     $classes = 'DISPLAY', 'NET', 'MEDIA', 'SCSIADAPTER', 'HDC', 'BLUETOOTH', 'SYSTEM', 'USB', 'IMAGE', 'CAMERA', 'BIOMETRIC', 'MONITOR', 'PRINTER'
     $seen = @{}
@@ -1352,6 +1353,7 @@ function New-Builds {
           <TextBlock x:Name="TxtAdmin" Foreground="#94A3B8" Margin="18,0,0,0" VerticalAlignment="Center"/>
         </StackPanel>
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+          <Button x:Name="BtnClaude" Content="🤖 Demander à Claude" Background="#D97757"/>
           <Button x:Name="BtnAll" Content="Tout analyser"/>
           <Button x:Name="BtnExport" Content="Exporter le rapport" Background="#0F766E"/>
         </StackPanel>
@@ -1378,6 +1380,13 @@ function New-Builds {
               <DataGridTextColumn Header="État" Binding="{Binding Etat}" Width="140" ElementStyle="{StaticResource Wrap}"/>
               <DataGridTextColumn Header="Détails" Binding="{Binding Details}" Width="1.3*" ElementStyle="{StaticResource Wrap}"/>
               <DataGridTextColumn Header="Que faire" Binding="{Binding Conseil}" Width="*" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTemplateColumn Header="Solution directe" Width="140">
+                <DataGridTemplateColumn.CellTemplate>
+                  <DataTemplate>
+                    <Button Content="{Binding ActionLabel}" IsEnabled="{Binding HasAction}" Margin="2" Padding="6,3" FontSize="12" Cursor="Hand" ToolTip="Voir la solution et l'appliquer"/>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
             </DataGrid.Columns>
           </DataGrid>
         </DockPanel>
@@ -1403,13 +1412,20 @@ function New-Builds {
               <DataGridTextColumn Header="Catégorie" Binding="{Binding Categorie}" Width="120" ElementStyle="{StaticResource Wrap}"/>
               <DataGridTextColumn Header="Problème détecté" Binding="{Binding Probleme}" Width="*" ElementStyle="{StaticResource Wrap}"/>
               <DataGridTextColumn Header="Solution" Binding="{Binding Solution}" Width="*" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTemplateColumn Header="Solution directe" Width="140">
+                <DataGridTemplateColumn.CellTemplate>
+                  <DataTemplate>
+                    <Button Content="{Binding ActionLabel}" IsEnabled="{Binding HasAction}" Margin="2" Padding="6,3" FontSize="12" Cursor="Hand" ToolTip="Voir la solution et l'appliquer"/>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
             </DataGrid.Columns>
           </DataGrid>
         </DockPanel>
       </TabItem>
 
       <!-- ================= CONFIGURATEUR ================= -->
-      <TabItem Header="  Configurateur PC  ">
+      <TabItem x:Name="TabBuilder" Header="  Configurateur PC  ">
         <Grid>
           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
           <WrapPanel Grid.Row="0" Margin="2">
@@ -1522,7 +1538,7 @@ function New-Builds {
             <Button x:Name="BtnReliability" Content="Moniteur de fiabilité" Background="#64748B"/>
           </WrapPanel>
           <TextBlock x:Name="TxtLogSummary" DockPanel.Dock="Top" Margin="6" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap"/>
-          <TextBlock DockPanel.Dock="Bottom" Margin="6,2" Foreground="#64748B" Text="Double-cliquer sur une ligne pour lire le message complet de l'événement."/>
+          <TextBlock DockPanel.Dock="Bottom" Margin="6,2" Foreground="#64748B" Text="Bouton « Corriger » ou double-clic sur une ligne : solution détaillée, message complet de l'événement et correction automatique quand c'est possible."/>
           <DataGrid x:Name="GridLogs">
             <DataGrid.Columns>
               <DataGridTextColumn Header="" Binding="{Binding Icone}" Width="34" ElementStyle="{StaticResource Center}"/>
@@ -1532,6 +1548,13 @@ function New-Builds {
               <DataGridTextColumn Header="Dernière" Binding="{Binding Derniere}" Width="85"/>
               <DataGridTextColumn Header="Diagnostic" Binding="{Binding Diagnostic}" Width="*" ElementStyle="{StaticResource Wrap}"/>
               <DataGridTextColumn Header="Réparation conseillée" Binding="{Binding Solution}" Width="*" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTemplateColumn Header="Solution directe" Width="140">
+                <DataGridTemplateColumn.CellTemplate>
+                  <DataTemplate>
+                    <Button Content="{Binding ActionLabel}" IsEnabled="{Binding HasAction}" Margin="2" Padding="6,3" FontSize="12" Cursor="Hand" ToolTip="Voir la solution et l'appliquer"/>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
             </DataGrid.Columns>
           </DataGrid>
         </DockPanel>
@@ -1549,7 +1572,7 @@ function New-Builds {
       </TabItem>
 
       <!-- ================= PILOTES ET MISES À JOUR ================= -->
-      <TabItem Header="  Pilotes et mises à jour  ">
+      <TabItem x:Name="TabDrivers" Header="  Pilotes et mises à jour  ">
         <Grid>
           <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="1.2*"/>
@@ -1571,6 +1594,13 @@ function New-Builds {
               <DataGridTextColumn Header="Version" Binding="{Binding Version}" Width="120"/>
               <DataGridTextColumn Header="Date" Binding="{Binding Date}" Width="85"/>
               <DataGridTextColumn Header="Remarque" Binding="{Binding Remarque}" Width="2*" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTemplateColumn Header="Solution directe" Width="140">
+                <DataGridTemplateColumn.CellTemplate>
+                  <DataTemplate>
+                    <Button Content="{Binding ActionLabel}" IsEnabled="{Binding HasAction}" Margin="2" Padding="6,3" FontSize="12" Cursor="Hand" ToolTip="Voir la solution et l'appliquer"/>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
             </DataGrid.Columns>
           </DataGrid>
           <WrapPanel Grid.Row="3" Margin="0,6,0,0">
@@ -1690,6 +1720,7 @@ function Show-Inventory {
 
 function Show-Compat {
     param($Issues)
+    Add-FixInfo $Issues 'compat'
     $Ui.GridCompat.ItemsSource = @($Issues)
     $c = @($Issues | Where-Object { $_.Gravite -eq 'Critique' }).Count
     $w = @($Issues | Where-Object { $_.Gravite -eq 'Avertissement' }).Count
@@ -1703,6 +1734,7 @@ $script:Health = @()
 function Update-Health {
     if (-not $script:Inventory) { return }
     try { $script:Health = @(Get-HealthReport $script:Inventory $script:Logs) } catch { Set-Status "Bilan de santé : $($_.Exception.Message)"; return }
+    Add-FixInfo $script:Health 'health'
     $Ui.GridHealth.ItemsSource = $script:Health
     $c = @($script:Health | Where-Object { $_.Gravite -eq 'Critique' }).Count
     $w = @($script:Health | Where-Object { $_.Gravite -eq 'Avertissement' }).Count
@@ -1736,6 +1768,7 @@ function Start-LogScan {
         param($r)
         if (-not $r) { return }
         $script:Logs = $r
+        Add-FixInfo $r.Rows 'logs'
         $Ui.GridLogs.ItemsSource = @($r.Rows)
         $txt = "$($r.Total) événements d'erreur/avertissement sur $($r.Days) jour(s) : $($r.Critical) problème(s) critique(s), $($r.Warnings) avertissement(s)"
         if ($r.Bsod) { $txt += " · $($r.Bsod) écran(s) bleu(s)" }
@@ -1749,19 +1782,19 @@ function Start-LogScan {
 
 # ---------------------------------------------------------------- Réparations
 $Repairs = @(
-    @{ T = 'Créer un point de restauration'; D = 'Sauvegarde de l''état du système avant toute modification (1 par 24 h maximum).'
+    @{ Id = 'restore'; T = 'Créer un point de restauration'; D = 'Sauvegarde de l''état du système avant toute modification (1 par 24 h maximum).'
        C = "Enable-ComputerRestore -Drive `"`$env:SystemDrive\`" -ErrorAction SilentlyContinue; Checkpoint-Computer -Description 'PC Inspecteur' -RestorePointType MODIFY_SETTINGS; Write-Host 'Point de restauration créé.' -ForegroundColor Green" }
-    @{ T = 'DISM : réparer l''image Windows'; D = 'Répare le magasin de composants de Windows via Windows Update (10 à 30 min). À lancer avant SFC.'
+    @{ Id = 'dism'; T = 'DISM : réparer l''image Windows'; D = 'Répare le magasin de composants de Windows via Windows Update (10 à 30 min). À lancer avant SFC.'
        C = 'DISM /Online /Cleanup-Image /RestoreHealth' }
-    @{ T = 'SFC : réparer les fichiers système'; D = 'Vérifie et remplace les fichiers système Windows corrompus (5 à 15 min).'
+    @{ Id = 'sfc'; T = 'SFC : réparer les fichiers système'; D = 'Vérifie et remplace les fichiers système Windows corrompus (5 à 15 min).'
        C = 'sfc /scannow' }
-    @{ T = 'Réparation complète (DISM + SFC)'; D = 'Enchaîne les deux réparations ci-dessus. Redémarrer ensuite.'
+    @{ Id = 'dismsfc'; T = 'Réparation complète (DISM + SFC)'; D = 'Enchaîne les deux réparations ci-dessus. Redémarrer ensuite.'
        C = 'DISM /Online /Cleanup-Image /RestoreHealth; sfc /scannow' }
-    @{ T = 'Vérifier le disque système (en ligne)'; D = 'Analyse le système de fichiers sans redémarrer (CHKDSK /scan).'
+    @{ Id = 'chkscan'; T = 'Vérifier le disque système (en ligne)'; D = 'Analyse le système de fichiers sans redémarrer (CHKDSK /scan).'
        C = 'chkdsk $env:SystemDrive /scan' }
-    @{ T = 'Planifier CHKDSK complet au redémarrage'; D = 'Réparation approfondie du disque système au prochain démarrage (peut être long).'
+    @{ Id = 'chkfull'; T = 'Planifier CHKDSK complet au redémarrage'; D = 'Réparation approfondie du disque système au prochain démarrage (peut être long).'
        C = 'fsutil dirty set $env:SystemDrive; Write-Host ''Vérification planifiée : redémarrez le PC.'' -ForegroundColor Green'; Q = 'Planifier une vérification complète du disque au prochain redémarrage ?' }
-    @{ T = 'Réinitialiser Windows Update'; D = 'Corrige les mises à jour bloquées ou en échec (vide le cache de Windows Update).'
+    @{ Id = 'resetwu'; T = 'Réinitialiser Windows Update'; D = 'Corrige les mises à jour bloquées ou en échec (vide le cache de Windows Update).'
        C = @'
 $s = 'wuauserv','cryptSvc','bits','msiserver'
 Write-Host 'Arrêt des services...'; $s | ForEach-Object { Stop-Service $_ -Force -ErrorAction SilentlyContinue }
@@ -1771,9 +1804,9 @@ Rename-Item "$env:SystemRoot\System32\catroot2" "catroot2.old$d" -ErrorAction Si
 Write-Host 'Redémarrage des services...'; $s | ForEach-Object { Start-Service $_ -ErrorAction SilentlyContinue }
 Write-Host 'Windows Update réinitialisé. Relancez la recherche de mises à jour.' -ForegroundColor Green
 '@ ; Q = 'Réinitialiser les composants de Windows Update ?' }
-    @{ T = 'Réparer le réseau'; D = 'Vide le cache DNS, réinitialise Winsock et la pile TCP/IP. Redémarrage nécessaire.'
+    @{ Id = 'network'; T = 'Réparer le réseau'; D = 'Vide le cache DNS, réinitialise Winsock et la pile TCP/IP. Redémarrage nécessaire.'
        C = 'ipconfig /flushdns; netsh winsock reset; netsh int ip reset; Write-Host ''Redémarrez le PC pour terminer.'' -ForegroundColor Green'; Q = 'Réinitialiser la configuration réseau (un redémarrage sera nécessaire) ?' }
-    @{ T = 'Nettoyer les fichiers temporaires'; D = 'Supprime les fichiers temporaires puis ouvre le Nettoyage de disque de Windows.'
+    @{ Id = 'temp'; T = 'Nettoyer les fichiers temporaires'; D = 'Supprime les fichiers temporaires puis ouvre le Nettoyage de disque de Windows.'
        C = @'
 $before = (Get-PSDrive ($env:SystemDrive.TrimEnd(':'))).Free
 Remove-Item "$env:TEMP\*" -Recurse -Force -ErrorAction SilentlyContinue
@@ -1782,21 +1815,21 @@ $after = (Get-PSDrive ($env:SystemDrive.TrimEnd(':'))).Free
 Write-Host ("Espace libéré : {0:N0} Mo" -f (($after - $before) / 1MB)) -ForegroundColor Green
 Start-Process cleanmgr.exe -ArgumentList "/d $env:SystemDrive"
 '@ }
-    @{ T = 'Nettoyer les anciennes mises à jour'; D = 'Supprime les versions remplacées des composants Windows (libère souvent plusieurs Go).'
+    @{ Id = 'cleanupwu'; T = 'Nettoyer les anciennes mises à jour'; D = 'Supprime les versions remplacées des composants Windows (libère souvent plusieurs Go).'
        C = 'DISM /Online /Cleanup-Image /StartComponentCleanup' }
-    @{ T = 'Diagnostic de mémoire Windows'; D = 'Teste la RAM au redémarrage (en cas d''écrans bleus ou de plantages).'; Open = 'mdsched.exe' }
-    @{ T = 'Rapport de batterie'; D = 'Génère un rapport détaillé de la batterie (portables) sur le Bureau.'
+    @{ Id = 'mdsched'; T = 'Diagnostic de mémoire Windows'; D = 'Teste la RAM au redémarrage (en cas d''écrans bleus ou de plantages).'; Open = 'mdsched.exe' }
+    @{ Id = 'battery'; T = 'Rapport de batterie'; D = 'Génère un rapport détaillé de la batterie (portables) sur le Bureau.'
        C = '$f = Join-Path ([Environment]::GetFolderPath(''Desktop'')) ''rapport-batterie.html''; powercfg /batteryreport /output $f; Start-Process $f' }
-    @{ T = 'Rapport énergétique'; D = 'Analyse pendant 60 s les problèmes d''économie d''énergie et de veille.'
+    @{ Id = 'energy'; T = 'Rapport énergétique'; D = 'Analyse pendant 60 s les problèmes d''économie d''énergie et de veille.'
        C = '$f = Join-Path ([Environment]::GetFolderPath(''Desktop'')) ''rapport-energie.html''; powercfg /energy /output $f; Start-Process $f' }
-    @{ T = 'Moniteur de fiabilité'; D = 'Historique des plantages et installations, jour par jour.'; Open = 'perfmon.exe'; A = '/rel' }
-    @{ T = 'Gestionnaire de périphériques'; D = 'Voir et réinstaller les pilotes des périphériques.'; Open = 'devmgmt.msc' }
-    @{ T = 'Restauration du système'; D = 'Revenir à un point de restauration précédent.'; Open = 'rstrui.exe' }
+    @{ Id = 'reliability'; T = 'Moniteur de fiabilité'; D = 'Historique des plantages et installations, jour par jour.'; Open = 'perfmon.exe'; A = '/rel' }
+    @{ Id = 'devmgr'; T = 'Gestionnaire de périphériques'; D = 'Voir et réinstaller les pilotes des périphériques.'; Open = 'devmgmt.msc' }
+    @{ Id = 'rstrui'; T = 'Restauration du système'; D = 'Revenir à un point de restauration précédent.'; Open = 'rstrui.exe' }
 )
 
 function Invoke-Repair {
-    param($R)
-    if ($R.Q) {
+    param($R, [switch]$NoConfirm)
+    if ($R.Q -and -not $NoConfirm) {
         $a = [System.Windows.MessageBox]::Show($R.Q, $AppName, 'YesNo', 'Question')
         if ("$a" -ne 'Yes') { return }
     }
@@ -2194,15 +2227,12 @@ $Ui.BtnReliability.Add_Click({ Start-Process perfmon.exe -ArgumentList '/rel' })
 $Ui.BtnDevMgr.Add_Click({ Start-Process devmgmt.msc })
 $Ui.BtnWuOpen.Add_Click({ Start-Process 'ms-settings:windowsupdate' })
 $Ui.BtnWuOptional.Add_Click({ Start-Process 'ms-settings:windowsupdate-optionalupdates' })
-$Ui.GridLogs.Add_MouseDoubleClick({
-    $it = $Ui.GridLogs.SelectedItem
-    if ($it -and $it.Message) { [void][System.Windows.MessageBox]::Show(($it.Message.Substring(0, [math]::Min(3000, $it.Message.Length))), "$($it.Source) - ID $($it.Id)") }
-})
 
 function Start-DriverScan {
     Start-Background -Status 'Analyse des pilotes (peut prendre 10 à 30 s)…' -Work { ,@(Get-DriverReport) } -OnDone {
         param($r)
         $script:Drivers = @($r)
+        Add-FixInfo $script:Drivers 'drivers'
         $Ui.GridDrivers.ItemsSource = $script:Drivers
         $c = @($script:Drivers | Where-Object { $_.Gravite -eq 'Critique' }).Count
         $w = @($script:Drivers | Where-Object { $_.Gravite -eq 'Avertissement' }).Count
@@ -2212,7 +2242,7 @@ function Start-DriverScan {
 }
 $Ui.BtnDrivers.Add_Click({ Start-DriverScan })
 
-$Ui.BtnWuSearch.Add_Click({
+function Start-WuSearch {
     $Ui.BtnWuSearch.IsEnabled = $false
     $Ui.TxtUpdates.Text = 'Recherche des mises à jour en cours (1 à 5 minutes)…'
     Start-Background -Status 'Recherche Windows Update en cours…' -Work { ,@(Search-WinUpdates) } -OnDone {
@@ -2227,7 +2257,8 @@ $Ui.BtnWuSearch.Add_Click({
         $Ui.BtnWuAll.IsEnabled = $canInstall
         Set-Status 'Recherche des mises à jour terminée.'
     }
-})
+}
+$Ui.BtnWuSearch.Add_Click({ Start-WuSearch })
 
 function Start-WuInstall {
     param($Items)
@@ -2252,7 +2283,7 @@ function Start-WuInstall {
 $Ui.BtnWuInstall.Add_Click({ Start-WuInstall @($Ui.GridUpdates.SelectedItems) })
 $Ui.BtnWuAll.Add_Click({ Start-WuInstall @($script:Updates) })
 
-$Ui.BtnWinget.Add_Click({
+function Invoke-WingetUpdate {
     if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
         [void][System.Windows.MessageBox]::Show("winget n'est pas installé. Installez « App Installer » depuis le Microsoft Store.", $AppName)
         Start-Process 'ms-windows-store://pdp/?productid=9NBLGGH4NNS1'
@@ -2260,18 +2291,20 @@ $Ui.BtnWinget.Add_Click({
     }
     Invoke-Repair @{ T = 'Mise à jour des applications (winget)'
         C = "winget upgrade --include-unknown --accept-source-agreements`nWrite-Host ''`nRead-Host 'Appuyez sur Entrée pour TOUT mettre à jour (ou fermez la fenêtre pour annuler)'`nwinget upgrade --all --include-unknown --accept-source-agreements --accept-package-agreements" }
-})
+}
+$Ui.BtnWinget.Add_Click({ Invoke-WingetUpdate })
 
-$Ui.BtnGpuSite.Add_Click({
+function Open-GpuDriverSite {
     $names = if ($script:Inventory) { (@($script:Inventory.Gpus) | ForEach-Object { $_.Name }) -join ' ' } else { (Get-SafeCim Win32_VideoController | ForEach-Object { $_.Name }) -join ' ' }
     $opened = $false
     if ($names -match 'NVIDIA|GeForce|Quadro') { Start-Process 'https://www.nvidia.com/fr-fr/software/nvidia-app/'; $opened = $true }
     if ($names -match 'AMD|Radeon') { Start-Process 'https://www.amd.com/fr/support/download/drivers.html'; $opened = $true }
     if ($names -match 'Intel') { Start-Process 'https://www.intel.fr/content/www/fr/fr/support/detect.html'; $opened = $true }
     if (-not $opened) { Start-Process 'ms-settings:windowsupdate' }
-})
+}
+$Ui.BtnGpuSite.Add_Click({ Open-GpuDriverSite })
 
-$Ui.BtnBoardSite.Add_Click({
+function Open-BoardSite {
     $bb = if ($script:Inventory) { $script:Inventory.Board } else { $null }
     $sys = if ($script:Inventory) { $script:Inventory.System } else { $null }
     $maker = "$($bb.Maker) $($sys.Maker)"
@@ -2289,7 +2322,8 @@ $Ui.BtnBoardSite.Add_Click({
     }
     if ($bb -and $bb.Product) { [System.Windows.Clipboard]::SetText("$($bb.Maker) $($bb.Product)"); Set-Status "Modèle « $($bb.Maker) $($bb.Product) » copié : collez-le dans la recherche du site." }
     Start-Process $url
-})
+}
+$Ui.BtnBoardSite.Add_Click({ Open-BoardSite })
 
 # Configurateur
 $Ui.BtnGenerate.Add_Click({
@@ -2327,6 +2361,482 @@ $Ui.BtnCopyBuild.Add_Click({
     Set-Status 'Liste des composants copiée dans le presse-papiers.'
 })
 $Ui.BtnOpenDb.Add_Click({ if ($script:DbDirty) { [void](Save-Db) }; if (Test-Path $DbPath) { Start-Process notepad.exe -ArgumentList "`"$DbPath`"" } })
+
+# ---------------------------------------------------------------- Assistant Claude
+# Deux modes : compte Claude (gratuit ou Pro) dans le navigateur, ou clé API Anthropic (réponses dans le logiciel).
+$ClaudeKeyPath = Join-Path $ScriptDir 'claude-cle.dat'   # clé chiffrée par Windows (DPAPI), lisible seulement par cet utilisateur sur ce PC
+$ClaudeModel = 'claude-opus-5-5'
+$script:ClaudeHistory = New-Object System.Collections.ArrayList
+
+function Get-ClaudeKey {
+    if (-not (Test-Path $ClaudeKeyPath)) { return $null }
+    try {
+        $sec = Get-Content $ClaudeKeyPath -Raw | ConvertTo-SecureString
+        [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec))
+    } catch { $null }
+}
+
+function Set-ClaudeKey {
+    param([string]$Key)
+    if ($Key) { ConvertTo-SecureString $Key.Trim() -AsPlainText -Force | ConvertFrom-SecureString | Set-Content $ClaudeKeyPath -Encoding ASCII }
+    elseif (Test-Path $ClaudeKeyPath) { Remove-Item $ClaudeKeyPath -Force }
+}
+
+function Get-DiagnosticContext {
+    $L = New-Object System.Collections.Generic.List[string]
+    $inv = $script:Inventory
+    if ($inv) {
+        $L.Add("PC : $($inv.System.Maker) $($inv.System.Model) - Windows : $($inv.OS.Caption) $($inv.OS.Version)")
+        $L.Add("Processeur : $($inv.Cpu.Name)")
+        $L.Add("Carte mère : $($inv.Board.Maker) $($inv.Board.Product) - BIOS $($inv.BIOS.Version)")
+        $L.Add("RAM : $($inv.RamTotalGB) Go ($(@($inv.RamModules).Count) barrette(s))")
+        foreach ($g in @($inv.Gpus)) { $L.Add("Carte graphique : $($g.Name) (pilote $($g.DriverVersion))") }
+        foreach ($d in @($inv.Disks)) { $L.Add("Disque : $($d.Name) $($d.SizeGB) Go $($d.Media) - santé : $($d.Health)") }
+        $L.Add("Firmware : $($inv.Firmware), Secure Boot : $($inv.SecureBoot), TPM : $($inv.TpmVersion)")
+    }
+    $add = {
+        param($title, $rows, $fmt)
+        $bad = @($rows | Where-Object { $_ -and $_.Gravite -in 'Critique', 'Avertissement' } | Select-Object -First 15)
+        if ($bad.Count) { $L.Add(''); $L.Add("$title :"); foreach ($r in $bad) { $L.Add('- [' + $r.Gravite + '] ' + (& $fmt $r)) } }
+    }
+    & $add 'Santé des composants' $script:Health { param($r) "$($r.Composant) : $($r.Details)" }
+    & $add 'Défauts de compatibilité' $script:Issues { param($r) "$($r.Categorie) : $($r.Probleme)" }
+    if ($script:Logs) { & $add "Journaux Windows ($($script:Logs.Days) j)" $script:Logs.Rows { param($r) "$($r.Source) ID $($r.Id) (x$($r.Nombre)) : $($r.Diagnostic)" } }
+    & $add 'Pilotes' $script:Drivers { param($r) "$($r.Peripherique) : $($r.Remarque)" }
+    $txt = $L -join "`n"
+    if (-not $txt) { $txt = "(l'analyse du PC n'est pas encore terminée)" }
+    $txt
+}
+
+function New-ClaudePrompt {
+    param([string]$Question, [switch]$WithContext)
+    $p = "Tu es un technicien informatique expert. Réponds en français, simplement, avec des étapes numérotées et concrètes, pour un utilisateur de Windows.`n"
+    if ($WithContext) { $p += "`nDiagnostic de mon PC (outil PC Inspecteur) :`n" + (Get-DiagnosticContext) + "`n" }
+    $p + "`nMa question : $Question"
+}
+
+[xml]$ClaudeXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Assistant Claude" Width="760" Height="680" WindowStartupLocation="CenterOwner" FontFamily="Segoe UI" FontSize="13" Background="White">
+  <DockPanel Margin="14">
+    <StackPanel DockPanel.Dock="Top">
+      <TextBlock Text="Assistant Claude" FontSize="19" FontWeight="SemiBold"/>
+      <TextBlock TextWrapping="Wrap" Foreground="#475569" Margin="0,4,0,8"
+        Text="Posez une question sur votre PC : le diagnostic de PC Inspecteur (composants, défauts, journaux, pilotes) peut être joint automatiquement pour une réponse adaptée."/>
+      <WrapPanel>
+        <RadioButton x:Name="RbWeb" GroupName="Mode" IsChecked="True" Margin="0,0,16,4" Content="Mon compte Claude, gratuit ou Pro (navigateur)"/>
+        <RadioButton x:Name="RbApi" GroupName="Mode" Margin="0,0,16,4" Content="Clé API Anthropic (réponse ici)"/>
+      </WrapPanel>
+      <StackPanel x:Name="PanelKey" Orientation="Horizontal" Margin="0,2,0,4" Visibility="Collapsed">
+        <TextBlock Text="Clé API :" VerticalAlignment="Center" Margin="0,0,6,0"/>
+        <PasswordBox x:Name="PwKey" Width="300" Padding="3"/>
+        <Button x:Name="BtnKeySave" Content="Enregistrer" Margin="6,0" Padding="8,3"/>
+        <Button x:Name="BtnKeyGet" Content="Obtenir une clé" Margin="0,0,6,0" Padding="8,3"/>
+        <Button x:Name="BtnKeyDel" Content="Oublier" Padding="8,3"/>
+      </StackPanel>
+      <TextBlock x:Name="TxtMode" TextWrapping="Wrap" Foreground="#64748B" Margin="0,0,0,8"/>
+    </StackPanel>
+    <StackPanel DockPanel.Dock="Bottom">
+      <CheckBox x:Name="ChkCtx" IsChecked="True" Margin="0,6,0,4" Content="Joindre le diagnostic de ce PC (aucun nom ni fichier personnel, seulement le matériel et les défauts)"/>
+      <TextBox x:Name="TxtAsk" Height="70" TextWrapping="Wrap" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" Padding="4"/>
+      <WrapPanel HorizontalAlignment="Right" Margin="0,6,0,0">
+        <Button x:Name="BtnAskSend" Content="Envoyer" Padding="16,6" Margin="4" Background="#D97757" Foreground="White" BorderThickness="0" FontWeight="SemiBold"/>
+        <Button x:Name="BtnAskCopy" Content="Copier la conversation" Padding="10,6" Margin="4"/>
+        <Button x:Name="BtnAskNew" Content="Nouvelle conversation" Padding="10,6" Margin="4"/>
+      </WrapPanel>
+    </StackPanel>
+    <TextBox x:Name="TxtChat" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Background="#F8FAFC" Padding="8" FontSize="13"/>
+  </DockPanel>
+</Window>
+'@
+
+function Update-ClaudeMode {
+    $c = $script:ClaudeUi
+    if ($c.RbApi.IsChecked) {
+        $c.PanelKey.Visibility = 'Visible'
+        $has = [bool](Get-ClaudeKey)
+        $c.TxtMode.Text = if ($has) { "Clé enregistrée (chiffrée sur ce PC). Les réponses s'affichent ici. Facturation à l'usage sur votre compte de la Console Anthropic (quelques centimes par question) : c'est un compte distinct de l'abonnement Claude Pro." }
+                          else { "Il faut une clé API Anthropic (console.anthropic.com, compte distinct de Claude Pro, facturé à l'usage). Collez-la puis « Enregistrer »." }
+        $c.BtnAskSend.Content = 'Envoyer'
+    } else {
+        $c.PanelKey.Visibility = 'Collapsed'
+        $c.TxtMode.Text = "Gratuit avec un compte Claude gratuit, ou avec vos limites Pro/Max. La question et le diagnostic sont copiés, puis claude.ai s'ouvre (connectez-vous si besoin). Si la zone de message est vide, faites Ctrl+V puis Entrée."
+        $c.BtnAskSend.Content = 'Ouvrir dans Claude.ai'
+    }
+}
+
+function Add-ChatLine {
+    param([string]$Who, [string]$Text)
+    $c = $script:ClaudeUi
+    $c.TxtChat.AppendText("$Who :`r`n$($Text.Trim() -replace "`r?`n", "`r`n")`r`n`r`n")
+    $c.TxtChat.ScrollToEnd()
+}
+
+function Send-ClaudeQuestion {
+    $c = $script:ClaudeUi
+    $q = $c.TxtAsk.Text.Trim()
+    if (-not $q) { return }
+    $withCtx = [bool]$c.ChkCtx.IsChecked
+    if ($c.RbWeb.IsChecked) {
+        $prompt = New-ClaudePrompt $q -WithContext:$withCtx
+        [System.Windows.Clipboard]::SetText($prompt)
+        $u = if ($prompt.Length -lt 6000) { 'https://claude.ai/new?q=' + [uri]::EscapeDataString($prompt) } else { 'https://claude.ai/new' }
+        Start-Process $u
+        Add-ChatLine 'Vous (envoyé à claude.ai)' $q
+        $c.TxtAsk.Text = ''
+        Set-Status 'Question copiée et claude.ai ouvert dans le navigateur (Ctrl+V si le message est vide).'
+        return
+    }
+    $key = Get-ClaudeKey
+    if (-not $key) { [void][System.Windows.MessageBox]::Show("Enregistrez d'abord une clé API Anthropic, ou choisissez le mode « Mon compte Claude ».", $AppName); return }
+    # Le diagnostic n'est joint qu'à la première question de la conversation
+    $content = if ($script:ClaudeHistory.Count -eq 0) { New-ClaudePrompt $q -WithContext:$withCtx } else { $q }
+    [void]$script:ClaudeHistory.Add(@{ role = 'user'; content = $content })
+    Add-ChatLine 'Vous' $q
+    $c.TxtAsk.Text = ''
+    $c.BtnAskSend.IsEnabled = $false
+    $c.TxtChat.AppendText("Claude réfléchit…`r`n")
+    $arg = @{ Key = $key; Model = $ClaudeModel; Messages = @($script:ClaudeHistory) }
+    Start-Background -Status 'Claude réfléchit…' -Arg $arg -Work {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            $body = @{ model = $JobArg.Model; max_tokens = 16000; fallbacks = 'default'
+                system = "Tu es l'assistant intégré au logiciel Windows PC Inspecteur. Tu aides à diagnostiquer et réparer des PC. Réponds en français, de façon claire et concrète, avec des étapes numérotées. Signale les manipulations risquées et conseille un point de restauration avant toute modification du système."
+                messages = @($JobArg.Messages) } | ConvertTo-Json -Depth 8
+            $hdr = @{ 'x-api-key' = $JobArg.Key; 'anthropic-version' = '2023-06-01'; 'anthropic-beta' = 'server-side-fallback-2026-07-01' }
+            $resp = Invoke-WebRequest -Uri 'https://api.anthropic.com/v1/messages' -Method Post -Headers $hdr -UseBasicParsing -TimeoutSec 300 `
+                     -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body))
+            $raw = New-Object IO.StreamReader($resp.RawContentStream, [Text.Encoding]::UTF8)
+            $j = $raw.ReadToEnd() | ConvertFrom-Json
+            $text = (@($j.content) | Where-Object { $_.type -eq 'text' } | ForEach-Object { $_.text }) -join "`n"
+            if ($j.stop_reason -eq 'refusal') { $text = "Claude a refusé de répondre à cette demande. Reformulez la question." }
+            elseif ($j.stop_reason -eq 'max_tokens') { $text += "`n(réponse tronquée)" }
+            [pscustomobject]@{ Ok = $true; Text = $text }
+        } catch {
+            $msg = $_.Exception.Message
+            try {
+                $sr = New-Object IO.StreamReader($_.Exception.Response.GetResponseStream(), [Text.Encoding]::UTF8)
+                $e = $sr.ReadToEnd() | ConvertFrom-Json
+                if ($e.error.message) { $msg = $e.error.message }
+                $code = [int]$_.Exception.Response.StatusCode
+                if ($code -eq 401) { $msg = "Clé API refusée : vérifiez-la ou créez-en une nouvelle. ($msg)" }
+                elseif ($code -eq 429) { $msg = "Trop de demandes ou limite atteinte : réessayez dans un instant. ($msg)" }
+                elseif ($code -eq 400 -and $msg -match 'credit') { $msg = "Crédit API épuisé : ajoutez du crédit sur console.anthropic.com. ($msg)" }
+            } catch { }
+            [pscustomobject]@{ Ok = $false; Text = $msg }
+        }
+    } -OnDone {
+        param($r)
+        $c = $script:ClaudeUi
+        $c.BtnAskSend.IsEnabled = $true
+        $t = $c.TxtChat.Text; $i = $t.LastIndexOf("Claude réfléchit…`r`n")
+        if ($i -ge 0) { $c.TxtChat.Text = $t.Remove($i) }
+        if ($r -and $r.Ok) {
+            [void]$script:ClaudeHistory.Add(@{ role = 'assistant'; content = $r.Text })
+            Add-ChatLine 'Claude' $r.Text
+            Set-Status 'Réponse de Claude reçue.'
+        } else {
+            $script:ClaudeHistory.RemoveAt($script:ClaudeHistory.Count - 1)
+            Add-ChatLine 'Erreur' "$(if ($r) { $r.Text } else { 'pas de réponse' })"
+            Set-Status 'Claude : échec de la demande.'
+        }
+    }
+}
+
+function Show-Claude {
+    param([string]$Question)
+    if (-not $script:ClaudeWin -or -not $script:ClaudeWin.IsLoaded) {
+        $w = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $ClaudeXaml))
+        $w.Owner = $Window
+        try { $w.Icon = $Window.Icon } catch { }
+        $c = @{}
+        foreach ($n in 'RbWeb', 'RbApi', 'PanelKey', 'PwKey', 'BtnKeySave', 'BtnKeyGet', 'BtnKeyDel', 'TxtMode', 'ChkCtx', 'TxtAsk', 'BtnAskSend', 'BtnAskCopy', 'BtnAskNew', 'TxtChat') { $c[$n] = $w.FindName($n) }
+        $script:ClaudeUi = $c
+        $script:ClaudeWin = $w
+        if (Get-ClaudeKey) { $c.RbApi.IsChecked = $true }
+        $c.RbWeb.Add_Checked({ Update-ClaudeMode })
+        $c.RbApi.Add_Checked({ Update-ClaudeMode })
+        $c.BtnKeySave.Add_Click({
+            $k = $script:ClaudeUi.PwKey.Password.Trim()
+            if ($k -notmatch '^sk-ant-') { [void][System.Windows.MessageBox]::Show("Une clé API Anthropic commence par « sk-ant- ».", $AppName); return }
+            Set-ClaudeKey $k; $script:ClaudeUi.PwKey.Password = ''; Update-ClaudeMode; Set-Status 'Clé API enregistrée (chiffrée).'
+        })
+        $c.BtnKeyGet.Add_Click({ Start-Process 'https://console.anthropic.com/settings/keys' })
+        $c.BtnKeyDel.Add_Click({ Set-ClaudeKey ''; Update-ClaudeMode; Set-Status 'Clé API supprimée de ce PC.' })
+        $c.BtnAskSend.Add_Click({ Send-ClaudeQuestion })
+        $c.TxtAsk.Add_KeyDown({ param($s, $e) if ($e.Key -eq 'Return' -and -not ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Shift)) { $e.Handled = $true; Send-ClaudeQuestion } })
+        $c.BtnAskCopy.Add_Click({ if ($script:ClaudeUi.TxtChat.Text) { [System.Windows.Clipboard]::SetText($script:ClaudeUi.TxtChat.Text); Set-Status 'Conversation copiée.' } })
+        $c.BtnAskNew.Add_Click({ $script:ClaudeHistory.Clear(); $script:ClaudeUi.TxtChat.Text = ''; Set-Status 'Nouvelle conversation.' })
+        Update-ClaudeMode
+        $w.Show()
+    }
+    if ($Question) { $script:ClaudeUi.TxtAsk.Text = $Question }
+    $script:ClaudeWin.Activate() | Out-Null
+    $script:ClaudeUi.TxtAsk.Focus() | Out-Null
+}
+$Ui.BtnClaude.Add_Click({ Show-Claude })
+
+
+# ---------------------------------------------------------------- Solutions : un remède pour chaque défaut
+function Invoke-RepairById {
+    param([string]$Id, [switch]$WithRestore)
+    $r = $Repairs | Where-Object { $_.Id -eq $Id } | Select-Object -First 1
+    if (-not $r) { return }
+    $r = $r.Clone()
+    if ($WithRestore -and $r.C) { $r.C = (($Repairs | Where-Object { $_.Id -eq 'restore' } | Select-Object -First 1).C) + "`n" + $r.C }
+    Invoke-Repair $r -NoConfirm
+}
+
+function Invoke-Console {
+    param([string]$Title, [string]$Cmd, [switch]$WithRestore)
+    $r = @{ T = $Title; C = $Cmd }
+    if ($WithRestore) { $r.C = (($Repairs | Where-Object { $_.Id -eq 'restore' } | Select-Object -First 1).C) + "`n" + $Cmd }
+    Invoke-Repair $r -NoConfirm
+}
+
+function Restart-ToFirmware {
+    $a = [System.Windows.MessageBox]::Show("Le PC va redémarrer directement dans le BIOS/UEFI dans 5 secondes.`nEnregistrez votre travail avant de continuer.`n`nRedémarrer maintenant ?", $AppName, 'YesNo', 'Warning')
+    if ("$a" -ne 'Yes') { return }
+    $p = Start-Process shutdown.exe -ArgumentList '/r /fw /t 5' -PassThru -Wait -WindowStyle Hidden
+    if ($p.ExitCode -ne 0) {
+        [void][System.Windows.MessageBox]::Show("Le redémarrage direct dans le BIOS n'est pas possible sur ce PC (BIOS ancien ou droits insuffisants).`n`nRedémarrez et appuyez plusieurs fois sur la touche du BIOS dès l'allumage : Suppr (Del) ou F2 sur la plupart des PC, F10 sur HP, F1 sur Lenovo.", $AppName)
+    }
+}
+
+function Restart-Now {
+    $a = [System.Windows.MessageBox]::Show("Le PC va redémarrer dans 5 secondes. Enregistrez votre travail.`n`nRedémarrer maintenant ?", $AppName, 'YesNo', 'Warning')
+    if ("$a" -eq 'Yes') { Start-Process shutdown.exe -ArgumentList '/r /t 5' -WindowStyle Hidden }
+}
+
+# Btn : texte du bouton d'action ; Restore : proposer un point de restauration avant ; Run : param($item, $withRestore)
+$Fixes = @{
+    'none'        = @{ }
+    'guide'       = @{ }
+    'websearch'   = @{ Btn = 'Rechercher cette erreur sur le web'; Run = { param($i, $r) Start-Process ('https://www.bing.com/search?q=' + [uri]::EscapeDataString("Windows observateur événements $($i.Source) ID $($i.Id)")) } }
+    'win11'       = @{ Btn = 'Ouvrir Windows Update'; Run = { param($i, $r) Start-Process 'ms-settings:windowsupdate' } }
+    'wu'          = @{ Btn = 'Rechercher les mises à jour'; Run = { param($i, $r) $Ui.Tabs.SelectedItem = $Ui.TabDrivers; Start-WuSearch } }
+    'wu-drivers'  = @{ Btn = 'Rechercher pilotes et mises à jour'; Run = { param($i, $r) $Ui.Tabs.SelectedItem = $Ui.TabDrivers; Start-WuSearch } }
+    'drivers'     = @{ Btn = 'Analyser les pilotes'; Run = { param($i, $r) $Ui.Tabs.SelectedItem = $Ui.TabDrivers; Start-DriverScan } }
+    'gpu-driver'  = @{ Btn = 'Télécharger le pilote graphique officiel'; Run = { param($i, $r) Open-GpuDriverSite } }
+    'board-site'  = @{ Btn = 'Site du fabricant (BIOS, firmware, pilotes)'; Run = { param($i, $r) Open-BoardSite } }
+    'devmgr'      = @{ Btn = 'Ouvrir le Gestionnaire de périphériques'; Run = { param($i, $r) Start-Process devmgmt.msc } }
+    'device-enable'    = @{ Btn = 'Réactiver le périphérique'; Run = { param($i, $r) Invoke-Console 'Réactivation du périphérique' "pnputil /enable-device `"$($i.Target)`"" } }
+    'device-reinstall' = @{ Btn = 'Réinstaller le périphérique et son pilote'; Restore = $true
+                            Run = { param($i, $r) Invoke-Console 'Réinstallation du périphérique' "pnputil /remove-device `"$($i.Target)`"`nStart-Sleep -Seconds 2`npnputil /scan-devices`nWrite-Host 'Si le problème persiste : redémarrer le PC, puis installer le pilote du fabricant.' -ForegroundColor Yellow" -WithRestore:$r } }
+    'uefi'        = @{ Btn = 'Redémarrer dans le BIOS/UEFI'; Run = { param($i, $r) Restart-ToFirmware } }
+    'tpm'         = @{ Btn = 'Ouvrir la gestion du TPM'; Run = { param($i, $r) Start-Process tpm.msc } }
+    'builder'     = @{ Btn = 'Ouvrir le configurateur PC'; Run = { param($i, $r) $Ui.Tabs.SelectedItem = $Ui.TabBuilder } }
+    'reboot'      = @{ Btn = 'Redémarrer maintenant'; Run = { param($i, $r) Restart-Now } }
+    'backup'      = @{ Btn = 'Ouvrir la sauvegarde Windows'; Run = { param($i, $r) Start-Process 'ms-settings:backup' } }
+    'temp'        = @{ Btn = 'Nettoyer le disque'; Run = { param($i, $r) Invoke-RepairById 'temp'; Start-Process 'ms-settings:storagesense' } }
+    'mdsched'     = @{ Btn = 'Lancer le test de la mémoire'; Run = { param($i, $r) Invoke-RepairById 'mdsched' } }
+    'battery'     = @{ Btn = 'Générer le rapport de batterie'; Run = { param($i, $r) Invoke-RepairById 'battery' } }
+    'reliability' = @{ Btn = 'Ouvrir le moniteur de fiabilité'; Run = { param($i, $r) Invoke-RepairById 'reliability' } }
+    'dismsfc'     = @{ Btn = 'Réparer Windows (DISM + SFC)'; Restore = $true; Run = { param($i, $r) Invoke-RepairById 'dismsfc' -WithRestore:$r } }
+    'chkscan'     = @{ Btn = 'Vérifier le disque'; Run = { param($i, $r) Invoke-RepairById 'chkscan' } }
+    'chkfull'     = @{ Btn = 'Planifier la réparation du disque'; Restore = $true; Run = { param($i, $r) Invoke-RepairById 'chkfull' -WithRestore:$r } }
+    'resetwu'     = @{ Btn = 'Réparer Windows Update'; Restore = $true; Run = { param($i, $r) Invoke-RepairById 'resetwu' -WithRestore:$r } }
+    'network'     = @{ Btn = 'Réparer le réseau'; Restore = $true; Run = { param($i, $r) Invoke-RepairById 'network' -WithRestore:$r } }
+    'aspm'        = @{ Btn = 'Désactiver l''économie d''énergie PCI Express'; Restore = $true
+                       Run = { param($i, $r) Invoke-Console 'Économie d''énergie PCI Express' "powercfg /setacvalueindex SCHEME_CURRENT SUB_PCIEXPRESS ASPM 0`npowercfg /setdcvalueindex SCHEME_CURRENT SUB_PCIEXPRESS ASPM 0`npowercfg /setactive SCHEME_CURRENT`nWrite-Host 'Gestion d''alimentation PCI Express désactivée.' -ForegroundColor Green" -WithRestore:$r } }
+    'apps-update' = @{ Btn = 'Mettre à jour les applications'; Run = { param($i, $r) Invoke-WingetUpdate } }
+    'power'       = @{ Btn = 'Ouvrir les options d''alimentation'; Run = { param($i, $r) Start-Process powercfg.cpl } }
+}
+
+function Get-DeviceFix {
+    param([int]$Code)
+    switch ($Code) { 22 { 'device-enable' } 28 { 'wu-drivers' } 14 { 'reboot' } 29 { 'uefi' } default { 'device-reinstall' } }
+}
+
+function Find-DeviceId {
+    param([string]$Text)
+    if (-not $script:Inventory) { return '' }
+    $cands = @($script:Inventory.Problems) + @($script:Inventory.Gpus | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Id = $_.PnpId } })
+    $d = $cands | Where-Object { $_.Name -and $_.Id -and $Text -like "*$($_.Name)*" } | Select-Object -First 1
+    if ($d) { $d.Id } else { '' }
+}
+
+function Get-FixAction {
+    param($Row, [string]$Kind)
+    if ($Row.Gravite -eq 'OK') { return @{ A = 'none' } }
+    switch ($Kind) {
+        'compat' {
+            $t = "$($Row.Probleme)"; $c = "$($Row.Categorie)"
+            if ($c -eq 'Périphériques' -or ($c -eq 'Carte graphique' -and $t -match '\(code \d+\)')) {
+                $code = if ($t -match '\(code (\d+)\)') { [int]$matches[1] } else { 0 }
+                return @{ A = (Get-DeviceFix $code); T = (Find-DeviceId $t) }
+            }
+            if ($t -match "plus pris en charge") { return @{ A = 'win11' } }
+            if ($t -match 'Legacy|BIOS hérité|TPM 2.0 absent|Secure Boot|XMP|EXPO|vitesse de base|JEDEC|tourne à|tournent à|Virtualisation') { return @{ A = 'uefi' } }
+            if ($t -match 'TPM non lisible') { return @{ A = 'tpm' } }
+            if ($t -match 'Processeur probablement non pris en charge') { return @{ A = 'builder' } }
+            if ($t -match 'modèles ou vitesses différents') { return @{ A = 'mdsched' } }
+            if ($t -match 'générique|Pilote de ') { return @{ A = 'gpu-driver' } }
+            if ($t -match 'Aucune carte graphique') { return @{ A = 'devmgr' } }
+            if ($c -eq 'Stockage' -and $t -match 'santé|erreur\(s\) de lecture|usure') { return @{ A = 'backup' } }
+            if ($t -match 'presque plein') { return @{ A = 'temp' } }
+            if ($c -eq 'BIOS') { return @{ A = 'board-site' } }
+            if ($c -eq 'Batterie') { return @{ A = 'battery' } }
+            if ($t -match 'redémarrage est en attente|redémarré depuis') { return @{ A = 'reboot' } }
+            if ($t -match 'Version de Windows 11 ancienne') { return @{ A = 'wu' } }
+        }
+        'health' {
+            $t = "$($Row.Details)"; $c = "$($Row.Composant)"
+            if ($c -eq 'Processeur') { if ($t -match 'erreur|écran') { return @{ A = 'uefi' } } else { return @{ A = 'guide' } } }
+            if ($c -like 'Mémoire*') { return @{ A = 'mdsched' } }
+            if ($c -eq 'Carte graphique') {
+                if ($t -match '\(code \d+\)') { return @{ A = 'device-reinstall'; T = (Find-DeviceId $t) } }
+                if ($t -match 'générique|plantage|écran') { return @{ A = 'gpu-driver' } }
+                return @{ A = 'guide' }
+            }
+            if ($c -like 'Disque*') { if ($t -match 'Santé : (?!bonne)|erreur|Usure') { return @{ A = 'backup' } } else { return @{ A = 'guide' } } }
+            if ($c -like 'Stockage*') { if ($t -match 'secteur|corruption') { return @{ A = 'chkfull' } } else { return @{ A = 'chkscan' } } }
+            if ($c -like 'Alimentation*') { return @{ A = 'reliability' } }
+            if ($c -like 'Carte mère*') { if ($t -match 'PCI Express') { return @{ A = 'aspm' } } else { return @{ A = 'board-site' } } }
+            if ($c -eq 'Batterie') { return @{ A = 'battery' } }
+            if ($c -like 'Windows*') {
+                if ($t -match 'périphérique') { return @{ A = 'drivers' } }
+                if ($t -match 'échec') { return @{ A = 'resetwu' } }
+                if ($t -match 'plantages') { return @{ A = 'dismsfc' } }
+                if ($t -match 'plein') { return @{ A = 'temp' } }
+                if ($t -match 'Redémarrage') { return @{ A = 'reboot' } }
+            }
+        }
+        'logs' {
+            $k = "$($Row.Source)|$($Row.Id)"
+            if ($Row.Source -eq 'Écran bleu') {
+                $h = "$($Row.Id)".ToLower() -replace '^0x0*', '0x'
+                if ($h -in '0x1a', '0x50', '0xa', '0x139', '0x19', '0x1e') { return @{ A = 'mdsched' } }
+                if ($h -in '0x116', '0x117') { return @{ A = 'gpu-driver' } }
+                if ($h -in '0xef', '0xc000021a') { return @{ A = 'dismsfc' } }
+                if ($h -in '0x133', '0x7a', '0x154', '0x77') { return @{ A = 'chkscan' } }
+                if ($h -in '0x124', '0x101', '0x9c') { return @{ A = 'uefi' } }
+                return @{ A = 'wu-drivers' }
+            }
+            $map = @{
+                'Microsoft-Windows-Kernel-Power|41' = 'reliability'; 'EventLog|6008' = 'reliability'
+                'Microsoft-Windows-WER-SystemErrorReporting|1001' = 'reliability'; 'BugCheck|1001' = 'reliability'
+                'Microsoft-Windows-WHEA-Logger|17' = 'aspm'; 'Microsoft-Windows-WHEA-Logger|18' = 'uefi'; 'Microsoft-Windows-WHEA-Logger|1' = 'uefi'
+                'Microsoft-Windows-WHEA-Logger|19' = 'uefi'; 'Microsoft-Windows-WHEA-Logger|47' = 'mdsched'
+                'disk|7' = 'backup'; 'disk|51' = 'chkscan'; 'disk|153' = 'chkscan'; 'disk|11' = 'chkscan'
+                'Ntfs|55' = 'chkfull'; 'Ntfs|98' = 'chkfull'; 'Microsoft-Windows-Ntfs|55' = 'chkfull'; 'Microsoft-Windows-Ntfs|98' = 'chkfull'
+                'storahci|129' = 'board-site'; 'stornvme|129' = 'board-site'; 'stornvme|11' = 'board-site'
+                'Display|4101' = 'gpu-driver'; 'Microsoft-Windows-WindowsUpdateClient|20' = 'resetwu'
+                'Microsoft-Windows-Kernel-Processor-Power|37' = 'power'; 'Microsoft-Windows-Kernel-PnP|219' = 'drivers'
+                'Microsoft-Windows-DistributedCOM|10016' = 'none'; 'Microsoft-Windows-DNS-Client|1014' = 'network'; 'Tcpip|4199' = 'network'
+                'Application Error|1000' = 'apps-update'; 'Application Hang|1002' = 'apps-update'
+                'Service Control Manager|7031' = 'dismsfc'; 'Service Control Manager|7034' = 'dismsfc'
+            }
+            if ($map.ContainsKey($k)) { return @{ A = $map[$k] } }
+            if ($Row.Source -match '^(nvlddmkm|amdkmdag|amdwddmg)') { return @{ A = 'gpu-driver' } }
+            if ($Row.Source -match '^(e1[dirc]express|Netwtw|rt640x64|rtwlan|Realtek)') { return @{ A = 'wu-drivers' } }
+            if ($Row.Source -eq 'volmgr') { return @{ A = 'guide' } }
+            if ($Row.Diagnostic -like 'Erreur non répertoriée*') { return @{ A = 'websearch' } }
+        }
+        'drivers' {
+            if ($Row.DeviceId) { return @{ A = (Get-DeviceFix ([int]$Row.Code)); T = $Row.DeviceId } }
+            if ($Row.Classe -eq 'DISPLAY') { return @{ A = 'gpu-driver' } }
+            if ($Row.Classe -in 'SYSTEM', 'HDC', 'SCSIADAPTER', 'USB') { return @{ A = 'board-site' } }
+            return @{ A = 'wu-drivers' }
+        }
+    }
+    @{ A = 'guide' }
+}
+
+function Add-FixInfo {
+    param($Rows, [string]$Kind)
+    foreach ($r in @($Rows)) {
+        if (-not $r) { continue }
+        $f = Get-FixAction $r $Kind
+        $a = $f.A; $tg = "$($f.T)"
+        if ($a -in 'device-enable', 'device-reinstall' -and -not $tg) { $a = 'devmgr' }
+        $fix = $Fixes[$a]
+        $lbl = if ($a -eq 'none') { '—' } elseif ($fix -and $fix.Run) { '🔧 Corriger' } else { '📋 Comment faire' }
+        $r | Add-Member -NotePropertyName Action -NotePropertyValue $a -Force
+        $r | Add-Member -NotePropertyName Target -NotePropertyValue $tg -Force
+        $r | Add-Member -NotePropertyName ActionLabel -NotePropertyValue $lbl -Force
+        $r | Add-Member -NotePropertyName HasAction -NotePropertyValue ($a -ne 'none') -Force
+    }
+}
+
+[xml]$SolutionXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Solution" Width="640" SizeToContent="Height" MaxHeight="760" WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        FontFamily="Segoe UI" FontSize="13" Background="White" ShowInTaskbar="False">
+  <ScrollViewer VerticalScrollBarVisibility="Auto">
+    <StackPanel Margin="20">
+      <TextBlock x:Name="STitle" FontSize="18" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,10"/>
+      <TextBlock Text="Problème" FontWeight="SemiBold" Foreground="#B91C1C"/>
+      <TextBlock x:Name="SProb" TextWrapping="Wrap" Margin="0,2,0,12"/>
+      <TextBlock Text="Solution" FontWeight="SemiBold" Foreground="#15803D"/>
+      <TextBlock x:Name="SSol" TextWrapping="Wrap" Margin="0,2,0,12"/>
+      <TextBlock x:Name="SAuto" TextWrapping="Wrap" Foreground="#475569" Margin="0,0,0,10"/>
+      <TextBox x:Name="SMsg" IsReadOnly="True" TextWrapping="Wrap" MaxHeight="160" VerticalScrollBarVisibility="Auto" Foreground="#475569" Margin="0,0,0,10"/>
+      <CheckBox x:Name="SRestore" IsChecked="True" Margin="0,0,0,12" Content="Créer d'abord un point de restauration (conseillé)"/>
+      <WrapPanel HorizontalAlignment="Right">
+        <Button x:Name="SRun" Padding="14,7" Margin="4" Background="#16A34A" Foreground="White" BorderThickness="0" FontWeight="SemiBold"/>
+        <Button x:Name="SAsk" Content="🤖 Demander à Claude" Padding="12,7" Margin="4"/>
+        <Button x:Name="SCopy" Content="Copier la solution" Padding="12,7" Margin="4"/>
+        <Button x:Name="SClose" Content="Fermer" Padding="12,7" Margin="4" IsCancel="True"/>
+      </WrapPanel>
+    </StackPanel>
+  </ScrollViewer>
+</Window>
+'@
+
+function Show-Solution {
+    param($Item)
+    if (-not $Item) { return }
+    $key = if ($Item.Action) { $Item.Action } else { 'guide' }
+    $fix = $Fixes[$key]; if (-not $fix) { $fix = $Fixes['guide'] }
+    $title = @($Item.Composant, $Item.Categorie, $Item.Peripherique, $Item.Source) | Where-Object { $_ } | Select-Object -First 1
+    $prob = @($Item.Probleme, $Item.Diagnostic, $Item.Details, $Item.Remarque) | Where-Object { $_ } | Select-Object -First 1
+    if ($Item.Etat -and $Item.Details) { $prob = "$($Item.Etat) : $($Item.Details)" }
+    $sol = @($Item.Solution, $Item.Conseil, $Item.Remarque) | Where-Object { $_ -and $_ -ne '-' } | Select-Object -First 1
+    if (-not $sol) { $sol = 'Aucune action nécessaire.' }
+
+    $dlg = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $SolutionXaml))
+    $dlg.Owner = $Window
+    if (Test-Path $IconPath) { try { $dlg.Icon = $Window.Icon } catch { } }
+    $f = @{}; foreach ($n in 'STitle', 'SProb', 'SSol', 'SAuto', 'SMsg', 'SRestore', 'SRun', 'SAsk', 'SCopy', 'SClose') { $f[$n] = $dlg.FindName($n) }
+    $f.STitle.Text = "$title"
+    $f.SProb.Text = "$prob"
+    $f.SSol.Text = "$sol"
+    if ($Item.Message) { $f.SMsg.Text = "Message Windows :`n" + $Item.Message.Substring(0, [math]::Min(2500, $Item.Message.Length)) } else { $f.SMsg.Visibility = 'Collapsed' }
+    if ($fix.Run) {
+        $f.SRun.Content = $fix.Btn
+        $f.SAuto.Text = "Le bouton vert applique la correction pour vous$(if ($fix.Restore) { ' (une fenêtre montre la progression)' } else { '' })."
+    } else {
+        $f.SRun.Visibility = 'Collapsed'
+        $f.SAuto.Text = "Cette correction demande une intervention de votre part : suivez la solution ci-dessus."
+    }
+    if (-not $fix.Restore) { $f.SRestore.Visibility = 'Collapsed' }
+    if (-not $IsAdmin -and $fix.Restore) { $f.SAuto.Text += ' Les droits administrateur seront demandés.' }
+    $script:SolCtx = @{ Fix = $fix; Item = $Item; Dlg = $dlg; F = $f; Text = "$title`r`nProblème : $prob`r`nSolution : $sol" }
+    $f.SCopy.Add_Click({ [System.Windows.Clipboard]::SetText($script:SolCtx.Text); Set-Status 'Solution copiée dans le presse-papiers.' })
+    $f.SClose.Add_Click({ $script:SolCtx.Dlg.Close() })
+    $f.SAsk.Add_Click({
+        $q = "J'ai ce problème : $($script:SolCtx.Text -replace "`r`n", ' - '). Peux-tu m'expliquer la cause probable et comment le résoudre pas à pas ?"
+        $script:SolCtx.Dlg.Close(); Show-Claude $q
+    })
+    $f.SRun.Add_Click({
+        $ctx = $script:SolCtx
+        $withRestore = [bool]($ctx.Fix.Restore -and $ctx.F.SRestore.IsChecked)
+        $ctx.Dlg.Close()
+        try { & $ctx.Fix.Run $ctx.Item $withRestore } catch { Set-Status "Correction impossible : $($_.Exception.Message)" }
+    })
+    [void]$dlg.ShowDialog()
+}
+
+foreach ($gn in 'GridCompat', 'GridHealth', 'GridLogs', 'GridDrivers') {
+    $Ui[$gn].AddHandler([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent, [System.Windows.RoutedEventHandler]{
+        param($s, $e)
+        $it = $e.OriginalSource.DataContext
+        if ($it -and $it.HasAction) { Show-Solution $it }
+    })
+    $Ui[$gn].Add_MouseDoubleClick({ param($s, $e) $it = $s.SelectedItem; if ($it -and $it.HasAction) { Show-Solution $it } })
+}
+
 
 # ---------------------------------------------------------------- Démarrage
 Initialize-Builder
