@@ -17,8 +17,8 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyDescription("Diagnostic matériel, compatibilité, journaux, pilotes et configurateur PC")]
 [assembly: AssemblyProduct("PC Inspecteur")]
 [assembly: AssemblyCopyright("PC Inspecteur")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 static class Program
 {
@@ -59,6 +59,8 @@ static class Program
             Directory.CreateDirectory(local);
             Extract("icone.ico", Path.Combine(local, "icone.ico"), true);
             try { File.Delete(Path.Combine(local, "PCInspecteur.ps1")); } catch (Exception) { }   // ancienne version
+            // Reste d'une mise à jour : l'ancien exe renommé (voir « Mise à jour » dans le script)
+            try { File.Delete(Path.Combine(Path.GetDirectoryName(exePath), "PC Inspecteur.ancien.exe")); } catch (Exception) { }
 
             // Données (prix saisis, configurations) : à côté de l'exe (clé USB) si on peut y écrire,
             // sinon dans %LOCALAPPDATA%\PCInspecteur.
@@ -71,7 +73,7 @@ static class Program
             using (StreamReader r = new StreamReader(s, System.Text.Encoding.UTF8))
                 code = r.ReadToEnd();
 
-            RunScript(code, local, data, noElevate);
+            RunScript(code, local, data, exePath, noElevate);
             return 0;
         }
         catch (Exception ex)
@@ -85,7 +87,7 @@ static class Program
     // Exécute le script dans ce processus, sur le thread STA principal (nécessaire pour la fenêtre WPF).
     // System.Management.Automation (PowerShell 5.1, intégré à Windows) est chargé par réflexion :
     // aucune référence n'est nécessaire à la compilation.
-    static void RunScript(string code, string appDir, string dataDir, bool noElevate)
+    static void RunScript(string code, string appDir, string dataDir, string exePath, bool noElevate)
     {
         Assembly sma = Assembly.Load("System.Management.Automation, Version=3.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35");
         Type tIss = sma.GetType("System.Management.Automation.Runspaces.InitialSessionState", true);
@@ -108,6 +110,7 @@ static class Program
             Method(tPs, "AddScript", typeof(string)).Invoke(ps, new object[] { code });
             addParam.Invoke(ps, new object[] { "AppDir", appDir });
             addParam.Invoke(ps, new object[] { "DataDir", dataDir });
+            addParam.Invoke(ps, new object[] { "ExePath", exePath });
             if (noElevate) addParam.Invoke(ps, new object[] { "NoElevate", true });
             Method(tPs, "Invoke").Invoke(ps, null);
         }

@@ -69,6 +69,18 @@ Un abonnement Claude Pro ne peut pas servir de clé à un logiciel tiers : c'est
 - Les fichiers se trouvent à côté du script : `composants.json` pour le catalogue et `mes-configs.json` pour les configurations. Avec l'exe, ils sont dans le dossier caché « PC Inspecteur - données » à côté de l'exe, et sont conservés lors des mises à jour de l'exe.
 - Si l'adresse de recherche Idealo change, il suffit de modifier `priceSearchUrl` dans `composants.json`.
 
+## Mises à jour du logiciel
+
+Au démarrage, PC Inspecteur vérifie s'il existe une nouvelle version sur GitHub (fichier `version.json` du dépôt). Si c'est le cas, le bouton **Mises à jour** devient vert. Un clic télécharge la nouvelle version, vérifie son empreinte SHA-256 et remplace l'exe à son emplacement (clé USB comprise). Il ne reste qu'à redémarrer le logiciel. Les configurations et les prix enregistrés sont conservés.
+
+Le dépôt doit être **public** pour que le téléchargement fonctionne sans compte GitHub.
+
+**Publier une nouvelle version :**
+1. Augmenter `$AppVersion` dans `PCInspecteur.ps1`.
+2. Recompiler l'exe.
+3. Mettre à jour `version.json` : numéro de version, empreinte SHA-256 de l'exe (commande PowerShell `Get-FileHash "PC Inspecteur.exe"`) et nouveautés.
+4. Envoyer le tout sur `main`.
+
 ## Recompiler l'exe
 
 Après une modification de `PCInspecteur.ps1` ou de `composants.json`, lancer `exe\build-exe.bat` sous Windows. Il utilise le compilateur C# déjà présent dans Windows (.NET Framework 4) : rien à installer.

@@ -6,7 +6,7 @@
     Windows 10 / 11 - PowerShell 5.1 (intégré à Windows), aucune installation requise.
     Lancer avec « Lancer PC Inspecteur.bat » (demande les droits administrateur).
 #>
-param([switch]$NoElevate, [string]$DataDir, [string]$AppDir)
+param([switch]$NoElevate, [string]$DataDir, [string]$AppDir, [string]$ExePath)
 
 $ErrorActionPreference = 'Continue'
 # Les erreurs inattendues sont notées dans erreur-demarrage.log ; si la fenêtre n'a pas pu s'ouvrir, elles sont affichées.
@@ -23,7 +23,7 @@ $ScriptDir  = if ($AppDir) { $AppDir } else { Split-Path -Parent $ScriptPath }
 if (-not $DataDir) { $DataDir = $ScriptDir }
 try { if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null } } catch { $DataDir = $ScriptDir }
 $AppName    = 'PC Inspecteur'
-$AppVersion = '1.1'
+$AppVersion = '1.2'
 
 # ---------------------------------------------------------------------------
 #  Élévation administrateur + mode STA (obligatoire pour WPF)
@@ -1356,6 +1356,7 @@ function New-Builds {
           <TextBlock x:Name="TxtAdmin" Foreground="#94A3B8" Margin="18,0,0,0" VerticalAlignment="Center"/>
         </StackPanel>
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+          <Button x:Name="BtnUpdate" Content="Mises à jour" Background="#64748B" ToolTip="Vérifier s'il existe une nouvelle version de PC Inspecteur"/>
           <Button x:Name="BtnShot" Content="📷 Capture" Background="#64748B" ToolTip="Capture de la fenêtre : copiée dans le presse-papiers et enregistrée sur le Bureau"/>
           <Button x:Name="BtnClaude" Content="🤖 Demander à Claude" Background="#D97757"/>
           <Button x:Name="BtnAll" Content="Tout analyser"/>
@@ -2868,9 +2869,107 @@ foreach ($gn in 'GridCompat', 'GridHealth', 'GridLogs', 'GridDrivers') {
 }
 
 
+# ---------------------------------------------------------------- Mise à jour du logiciel
+# version.json (dans le dépôt GitHub) : { "version": "1.2", "sha256": "...", "notes": "..." }
+$UpdateBase = 'https://raw.githubusercontent.com/tdominique51100-hue/outil-pc/main/'
+$UpdatePage = 'https://github.com/tdominique51100-hue/outil-pc'
+$script:UpdateInfo = $null
+
+function Start-UpdateCheck {
+    param([switch]$Manual)
+    if ($Manual) { $Ui.BtnUpdate.IsEnabled = $false }
+    Start-Background -Status $(if ($Manual) { 'Recherche d''une mise à jour de PC Inspecteur…' } else { '' }) -Arg @{ Url = $UpdateBase + 'version.json'; Manual = [bool]$Manual } -Work {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            $r = Invoke-WebRequest -Uri ($JobArg.Url + '?t=' + [DateTime]::Now.Ticks) -UseBasicParsing -TimeoutSec 20
+            $raw = New-Object IO.StreamReader($r.RawContentStream, [Text.Encoding]::UTF8)
+            $j = $raw.ReadToEnd() | ConvertFrom-Json
+            [pscustomobject]@{ Ok = $true; Version = "$($j.version)"; Sha = "$($j.sha256)"; Notes = "$($j.notes)"; Manual = $JobArg.Manual }
+        } catch { [pscustomobject]@{ Ok = $false; Error = $_.Exception.Message; Manual = $JobArg.Manual } }
+    } -OnDone {
+        param($r)
+        $Ui.BtnUpdate.IsEnabled = $true
+        if (-not $r -or -not $r.Ok) {
+            if ($r -and $r.Manual) {
+                $m = "$($r.Error)"
+                if ($m -match '404|introuvable|Not Found') { $m = "Le dépôt GitHub n'est pas accessible publiquement (dépôt privé ?)." }
+                [void][System.Windows.MessageBox]::Show("Impossible de vérifier les mises à jour :`n$m", $AppName)
+                Set-Status 'Vérification des mises à jour impossible.'
+            }
+            return
+        }
+        $new = $null; $cur = $null
+        if (-not [version]::TryParse($r.Version, [ref]$new) -or -not [version]::TryParse($AppVersion, [ref]$cur)) { return }
+        if ($new -gt $cur) {
+            $script:UpdateInfo = $r
+            $Ui.BtnUpdate.Content = "⬆ Mise à jour $($r.Version)"
+            $Ui.BtnUpdate.Background = '#16A34A'
+            Set-Status "Une nouvelle version de PC Inspecteur est disponible : $($r.Version). Cliquer sur « Mise à jour » pour l'installer."
+            if ($r.Manual) { Install-Update }
+        } elseif ($r.Manual) {
+            Set-Status "PC Inspecteur est à jour (version $AppVersion)."
+            [void][System.Windows.MessageBox]::Show("PC Inspecteur est à jour (version $AppVersion).", $AppName)
+        }
+    }
+}
+
+function Install-Update {
+    $u = $script:UpdateInfo
+    if (-not $u) { Start-UpdateCheck -Manual; return }
+    if (-not $ExePath -or -not (Test-Path $ExePath)) {
+        [void][System.Windows.MessageBox]::Show("Version $($u.Version) disponible.`n`nPC Inspecteur a été lancé sans l'exe : téléchargez la nouvelle version sur GitHub.", $AppName)
+        Start-Process $UpdatePage; return
+    }
+    $msg = "Installer la version $($u.Version) de PC Inspecteur (version actuelle : $AppVersion) ?"
+    if ($u.Notes) { $msg += "`n`nNouveautés :`n$($u.Notes)" }
+    $msg += "`n`nLe fichier « $(Split-Path $ExePath -Leaf) » sera remplacé. Vos configurations et prix enregistrés sont conservés."
+    if ("$([System.Windows.MessageBox]::Show($msg, $AppName, 'YesNo', 'Question'))" -ne 'Yes') { return }
+    $Ui.BtnUpdate.IsEnabled = $false
+    Start-Background -Status "Téléchargement de la version $($u.Version)…" -Arg @{ Url = $UpdateBase + 'PC%20Inspecteur.exe'; Out = "$ExePath.nouveau"; Sha = $u.Sha } -Work {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            if (Test-Path $JobArg.Out) { Remove-Item $JobArg.Out -Force }
+            Invoke-WebRequest -Uri ($JobArg.Url + '?t=' + [DateTime]::Now.Ticks) -OutFile $JobArg.Out -UseBasicParsing -TimeoutSec 300
+            $h = (Get-FileHash $JobArg.Out -Algorithm SHA256).Hash
+            if ($JobArg.Sha -and $h -ne $JobArg.Sha.ToUpper()) {
+                Remove-Item $JobArg.Out -Force -ErrorAction SilentlyContinue
+                return [pscustomobject]@{ Ok = $false; Error = 'Le fichier téléchargé est incomplet ou différent de la version publiée (empreinte SHA-256 incorrecte). Réessayez plus tard.' }
+            }
+            [pscustomobject]@{ Ok = $true }
+        } catch { [pscustomobject]@{ Ok = $false; Error = $_.Exception.Message } }
+    } -OnDone {
+        param($r)
+        $Ui.BtnUpdate.IsEnabled = $true
+        if (-not $r -or -not $r.Ok) {
+            [void][System.Windows.MessageBox]::Show("Échec du téléchargement de la mise à jour :`n$(if ($r) { $r.Error })", $AppName)
+            Set-Status 'Mise à jour non installée.'; return
+        }
+        # Windows autorise à renommer un exe en cours d'exécution : l'ancien est mis de côté (supprimé au prochain lancement)
+        $old = Join-Path (Split-Path $ExePath) 'PC Inspecteur.ancien.exe'
+        try {
+            if (Test-Path $old) { Remove-Item $old -Force -ErrorAction Stop }
+            [IO.File]::Move($ExePath, $old)
+            try { (Get-Item $old -Force).Attributes = 'Hidden' } catch { }
+            [IO.File]::Move("$ExePath.nouveau", $ExePath)
+        } catch {
+            if (-not (Test-Path $ExePath) -and (Test-Path $old)) { try { [IO.File]::Move($old, $ExePath) } catch { } }
+            [void][System.Windows.MessageBox]::Show("La nouvelle version est téléchargée mais n'a pas pu remplacer l'ancienne :`n$($_.Exception.Message)`n`nFermez PC Inspecteur, supprimez « $(Split-Path $ExePath -Leaf) » puis renommez « $(Split-Path $ExePath -Leaf).nouveau » en « $(Split-Path $ExePath -Leaf) ».", $AppName)
+            Start-Process explorer.exe -ArgumentList "/select,`"$ExePath.nouveau`""
+            return
+        }
+        Set-Status "Version $($script:UpdateInfo.Version) installée."
+        if ("$([System.Windows.MessageBox]::Show("Version $($script:UpdateInfo.Version) installée. Redémarrer PC Inspecteur maintenant ?", $AppName, 'YesNo', 'Question'))" -eq 'Yes') {
+            Start-Process $ExePath
+            $Window.Close()
+        }
+    }
+}
+$Ui.BtnUpdate.Add_Click({ if ($script:UpdateInfo) { Install-Update } else { Start-UpdateCheck -Manual } })
+
+
 # ---------------------------------------------------------------- Démarrage
 Initialize-Builder
-$Window.Add_ContentRendered({ Start-InventoryScan; Start-LogScan })
+$Window.Add_ContentRendered({ Start-InventoryScan; Start-LogScan; Start-UpdateCheck })
 $Window.Add_Closed({ $JobTimer.Stop(); foreach ($j in @($script:Jobs)) { try { $j.PS.Stop(); $j.RS.Close() } catch { } } })
 if ($Window) { [void]$Window.ShowDialog() }
 else {
