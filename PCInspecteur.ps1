@@ -1,0 +1,1828 @@
+﻿<#
+    PC Inspecteur
+    Diagnostic matériel, compatibilité, journaux, réparations, pilotes / mises à jour
+    et configurateur de PC sur mesure.
+
+    Windows 10 / 11 - PowerShell 5.1 (intégré à Windows), aucune installation requise.
+    Lancer avec « Lancer PC Inspecteur.bat » (demande les droits administrateur).
+#>
+param([switch]$NoElevate)
+
+$ErrorActionPreference = 'Continue'
+$ScriptPath = $MyInvocation.MyCommand.Path
+$ScriptDir  = Split-Path -Parent $ScriptPath
+$AppName    = 'PC Inspecteur'
+$AppVersion = '1.0'
+
+# ---------------------------------------------------------------------------
+#  Élévation administrateur + mode STA (obligatoire pour WPF)
+# ---------------------------------------------------------------------------
+$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+
+if ((-not $IsAdmin -and -not $NoElevate) -or [Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') {
+    $argList = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$ScriptPath`""
+    if ($NoElevate) { $argList += ' -NoElevate' }
+    try {
+        if ($IsAdmin -or $NoElevate) { Start-Process powershell.exe -ArgumentList $argList -ErrorAction Stop }
+        else { Start-Process powershell.exe -Verb RunAs -ArgumentList $argList -ErrorAction Stop }
+        exit
+    } catch {
+        # Refus de l'UAC : on continue en mode limité si on est déjà en STA
+        if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') { exit }
+    }
+}
+
+try { Unblock-File -Path (Join-Path $ScriptDir '*') -ErrorAction SilentlyContinue } catch { }
+
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
+
+# Masque la console PowerShell
+try {
+    Add-Type -Namespace PCI -Name Win -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();
+[DllImport("user32.dll")]   public static extern bool ShowWindow(System.IntPtr h, int n);
+'@ -ErrorAction Stop
+    [void][PCI.Win]::ShowWindow([PCI.Win]::GetConsoleWindow(), 0)
+} catch { }
+
+# ===========================================================================
+#  FONCTIONS D'ANALYSE (exécutées aussi en arrière-plan dans des runspaces)
+# ===========================================================================
+$CoreScript = {
+
+$SevOrder = @{ 'Critique' = 0; 'Avertissement' = 1; 'Info' = 2; 'OK' = 3 }
+$SevIcon  = @{ 'Critique' = '⛔'; 'Avertissement' = '⚠'; 'Info' = 'ℹ'; 'OK' = '✔' }
+
+function Get-SafeCim {
+    param([string]$Class, [string]$Namespace = 'root/cimv2', [string]$Filter)
+    try {
+        if ($Filter) { @(Get-CimInstance -ClassName $Class -Namespace $Namespace -Filter $Filter -ErrorAction Stop) }
+        else         { @(Get-CimInstance -ClassName $Class -Namespace $Namespace -ErrorAction Stop) }
+    } catch { @() }
+}
+
+function New-Issue {
+    param([string]$Gravite, [string]$Categorie, [string]$Probleme, [string]$Solution)
+    [pscustomobject]@{
+        Icone     = $SevIcon[$Gravite]
+        Gravite   = $Gravite
+        Categorie = $Categorie
+        Probleme  = $Probleme
+        Solution  = $Solution
+    }
+}
+
+function Format-Size {
+    param([double]$Bytes)
+    if ($Bytes -ge 1TB) { '{0:N2} To' -f ($Bytes / 1TB) }
+    elseif ($Bytes -ge 1GB) { '{0:N0} Go' -f ($Bytes / 1GB) }
+    else { '{0:N0} Mo' -f ($Bytes / 1MB) }
+}
+
+function Get-MemTypeName {
+    param($Code)
+    switch ([int]$Code) {
+        20 { 'DDR' } 21 { 'DDR2' } 24 { 'DDR3' } 26 { 'DDR4' } 29 { 'LPDDR3' }
+        30 { 'LPDDR4' } 34 { 'DDR5' } 35 { 'LPDDR5' } default { 'Inconnu' }
+    }
+}
+
+function Get-GpuVram {
+    param([string]$Name)
+    $base = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+    foreach ($k in @(Get-ChildItem $base -ErrorAction SilentlyContinue)) {
+        $p = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue
+        if ($p -and $p.DriverDesc -eq $Name) {
+            $q = $p.'HardwareInformation.qwMemorySize'
+            if ($q) { return [double]$q }
+            $m = $p.'HardwareInformation.MemorySize'
+            if ($m -is [byte[]]) { return [double][BitConverter]::ToUInt32($m, 0) }
+            if ($m) { return [double]$m }
+        }
+    }
+    return $null
+}
+
+function Get-ChannelLetter {
+    param([string]$Text)
+    $ctrl = if ($Text -match 'Controller(\d)') { "C$($matches[1])-" } else { '' }
+    if ($Text -match 'CHANNEL\s*([A-H])\b')       { return $ctrl + $matches[1].ToUpper() }
+    if ($Text -match 'Channel([A-H])')            { return $ctrl + $matches[1].ToUpper() }
+    if ($Text -match 'DIMM[_\s-]?([A-H])\d')      { return $ctrl + $matches[1].ToUpper() }
+    return $null
+}
+
+function Test-PendingReboot {
+    $keys = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending',
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
+    )
+    foreach ($k in $keys) { if (Test-Path $k) { return $true } }
+    try {
+        $p = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction Stop
+        if ($p.PendingFileRenameOperations) { return $true }
+    } catch { }
+    return $false
+}
+
+function ConvertTo-Text {
+    param($Value, [hashtable]$Map)
+    if ($null -eq $Value) { return '' }
+    $s = "$Value"
+    if ($Map -and $Map.ContainsKey($s)) { return $Map[$s] }
+    return $s
+}
+
+function Get-Inventory {
+    $os    = Get-SafeCim Win32_OperatingSystem | Select-Object -First 1
+    $cs    = Get-SafeCim Win32_ComputerSystem  | Select-Object -First 1
+    $cpus  = Get-SafeCim Win32_Processor
+    $bb    = Get-SafeCim Win32_BaseBoard | Select-Object -First 1
+    $bios  = Get-SafeCim Win32_BIOS | Select-Object -First 1
+    $mems  = Get-SafeCim Win32_PhysicalMemory
+    $arr   = Get-SafeCim Win32_PhysicalMemoryArray | Where-Object { $_.Use -eq 3 -or $null -eq $_.Use }
+    $vids  = Get-SafeCim Win32_VideoController
+    $ddrv  = Get-SafeCim Win32_DiskDrive
+
+    # --- Processeur
+    $cpu = $cpus | Select-Object -First 1
+    $cpuInfo = [pscustomobject]@{
+        Name     = if ($cpu) { ($cpu.Name -replace '\s+', ' ').Trim() } else { 'Inconnu' }
+        Cores    = ($cpus | Measure-Object -Property NumberOfCores -Sum).Sum
+        Threads  = ($cpus | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum
+        MaxClock = if ($cpu) { $cpu.MaxClockSpeed } else { 0 }
+        Socket   = if ($cpu) { $cpu.SocketDesignation } else { '' }
+        Arch     = if ($cpu) { $cpu.AddressWidth } else { 0 }
+        Virt     = if ($cpu -and -not ($cs -and $cs.HypervisorPresent)) { $cpu.VirtualizationFirmwareEnabled } else { $null }
+    }
+
+    # --- Mémoire
+    $modules = foreach ($m in $mems) {
+        [pscustomobject]@{
+            Slot       = $m.DeviceLocator
+            Bank       = $m.BankLabel
+            CapacityGB = [math]::Round($m.Capacity / 1GB, 0)
+            Speed      = [int]$m.Speed
+            Configured = [int]$m.ConfiguredClockSpeed
+            Type       = Get-MemTypeName $m.SMBIOSMemoryType
+            Maker      = "$($m.Manufacturer)".Trim()
+            Part       = "$($m.PartNumber)".Trim()
+        }
+    }
+    $modules = @($modules)
+    $ramSlots = ($arr | Measure-Object -Property MemoryDevices -Sum).Sum
+    $maxKB = 0
+    foreach ($a in $arr) {
+        $v = if ($a.MaxCapacityEx) { [double]$a.MaxCapacityEx } else { [double]$a.MaxCapacity }
+        $maxKB += $v
+    }
+    $ramTotal = if ($cs) { [math]::Round($cs.TotalPhysicalMemory / 1GB, 1) } else { 0 }
+
+    # --- Cartes graphiques
+    $gpus = foreach ($v in $vids) {
+        $vram = Get-GpuVram $v.Name
+        if (-not $vram -and $v.AdapterRAM) { $vram = [double][uint32]$v.AdapterRAM }
+        [pscustomobject]@{
+            Name          = $v.Name
+            DriverVersion = $v.DriverVersion
+            DriverDate    = $v.DriverDate
+            Vram          = $vram
+            Resolution    = if ($v.CurrentHorizontalResolution) { "$($v.CurrentHorizontalResolution) x $($v.CurrentVerticalResolution) @ $($v.CurrentRefreshRate) Hz" } else { '' }
+            Status        = $v.Status
+            ErrorCode     = $v.ConfigManagerErrorCode
+        }
+    }
+    $gpus = @($gpus)
+
+    # --- Disques
+    $sysLetter = $env:SystemDrive.TrimEnd(':')
+    $sysDiskNum = $null
+    try { $sysDiskNum = "$((Get-Partition -DriveLetter $sysLetter -ErrorAction Stop).DiskNumber)" } catch { }
+    $mediaMap  = @{ '0' = 'Non spécifié'; '3' = 'HDD'; '4' = 'SSD'; '5' = 'SCM'; 'Unspecified' = 'Non spécifié' }
+    $busMap    = @{ '7' = 'USB'; '8' = 'RAID'; '11' = 'SATA'; '17' = 'NVMe'; '10' = 'SAS'; '3' = 'ATA' }
+    $healthMap = @{ '0' = 'Healthy'; '1' = 'Warning'; '2' = 'Unhealthy'; '5' = 'Unknown' }
+    $disks = @()
+    $pds = @()
+    try { $pds = @(Get-PhysicalDisk -ErrorAction Stop) } catch { }
+    foreach ($d in $pds) {
+        $rel = $null
+        try { $rel = Get-StorageReliabilityCounter -PhysicalDisk $d -ErrorAction Stop } catch { }
+        $disks += [pscustomobject]@{
+            Num      = "$($d.DeviceId)"
+            Name     = $d.FriendlyName
+            Media    = ConvertTo-Text $d.MediaType $mediaMap
+            Bus      = ConvertTo-Text $d.BusType $busMap
+            SizeGB   = [math]::Round($d.Size / 1GB, 0)
+            Health   = ConvertTo-Text $d.HealthStatus $healthMap
+            IsSystem = ("$($d.DeviceId)" -eq $sysDiskNum)
+            Temp     = if ($rel) { $rel.Temperature } else { $null }
+            Wear     = if ($rel) { $rel.Wear } else { $null }
+            ReadErr  = if ($rel) { $rel.ReadErrorsUncorrected } else { $null }
+            Hours    = if ($rel) { $rel.PowerOnHours } else { $null }
+            Smart    = ''
+        }
+    }
+    foreach ($dd in $ddrv) {
+        $match = $disks | Where-Object { $_.Num -eq "$($dd.Index)" } | Select-Object -First 1
+        if ($match) { $match.Smart = $dd.Status }
+        elseif (-not $pds) {
+            $disks += [pscustomobject]@{ Num = "$($dd.Index)"; Name = $dd.Model; Media = 'Inconnu'; Bus = $dd.InterfaceType
+                SizeGB = [math]::Round($dd.Size / 1GB, 0); Health = 'Unknown'; IsSystem = $false; Temp = $null; Wear = $null
+                ReadErr = $null; Hours = $null; Smart = $dd.Status }
+        }
+    }
+
+    # --- Volumes
+    $vols = @()
+    try {
+        $vols = @(Get-Volume -ErrorAction Stop | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' -and $_.Size -gt 0 } | ForEach-Object {
+            [pscustomobject]@{
+                Letter  = "$($_.DriveLetter):"
+                Label   = $_.FileSystemLabel
+                FS      = $_.FileSystem
+                SizeGB  = [math]::Round($_.Size / 1GB, 1)
+                FreeGB  = [math]::Round($_.SizeRemaining / 1GB, 1)
+                FreePct = [math]::Round(100 * $_.SizeRemaining / $_.Size, 0)
+            }
+        })
+    } catch {
+        $vols = @(Get-SafeCim Win32_LogicalDisk -Filter 'DriveType=3' | Where-Object { $_.Size -gt 0 } | ForEach-Object {
+            [pscustomobject]@{ Letter = $_.DeviceID; Label = $_.VolumeName; FS = $_.FileSystem
+                SizeGB = [math]::Round($_.Size / 1GB, 1); FreeGB = [math]::Round($_.FreeSpace / 1GB, 1)
+                FreePct = [math]::Round(100 * $_.FreeSpace / $_.Size, 0) }
+        })
+    }
+
+    # --- Firmware / sécurité
+    $fw = $env:firmware_type
+    if (-not $fw) {
+        try { $fw = if ((bcdedit /enum '{current}' 2>$null) -match 'winload\.efi') { 'UEFI' } else { 'Legacy' } } catch { $fw = 'Inconnu' }
+    }
+    $sb = 'Inconnu'
+    try { $sb = if (Confirm-SecureBootUEFI -ErrorAction Stop) { 'Activé' } else { 'Désactivé' } }
+    catch { if ($_.Exception.Message -match 'not supported|non pris en charge|nicht unterst') { $sb = 'Non supporté (BIOS Legacy)' } }
+
+    $tpmVer = $null; $tpmPresent = $null
+    $tpm = Get-SafeCim -Class Win32_Tpm -Namespace 'root/cimv2/Security/MicrosoftTpm' | Select-Object -First 1
+    if ($tpm) {
+        $tpmPresent = $true
+        $tpmVer = ("$($tpm.SpecVersion)" -split ',')[0].Trim()
+    } else {
+        try { $t = Get-Tpm -ErrorAction Stop; $tpmPresent = [bool]$t.TpmPresent } catch { }
+    }
+
+    # --- Batterie (portables)
+    $battery = $null
+    if (Get-SafeCim Win32_Battery) {
+        $static = Get-SafeCim -Class BatteryStaticData -Namespace 'root/wmi' | Select-Object -First 1
+        $full   = Get-SafeCim -Class BatteryFullChargedCapacity -Namespace 'root/wmi' | Select-Object -First 1
+        if ($static -and $full -and $static.DesignedCapacity -gt 0) {
+            $battery = [pscustomobject]@{
+                DesignWh = [math]::Round($static.DesignedCapacity / 1000, 1)
+                FullWh   = [math]::Round($full.FullChargedCapacity / 1000, 1)
+                WearPct  = [math]::Round(100 - (100 * $full.FullChargedCapacity / $static.DesignedCapacity), 0)
+            }
+        }
+    }
+
+    # --- Périphériques en erreur
+    $probs = @(Get-SafeCim Win32_PnPEntity -Filter 'ConfigManagerErrorCode <> 0' |
+        Where-Object { $_.ConfigManagerErrorCode -notin 24, 45 } |
+        ForEach-Object { [pscustomobject]@{ Name = $(if ($_.Name) { $_.Name } else { $_.DeviceID }); Code = [int]$_.ConfigManagerErrorCode; Class = $_.PNPClass; Id = $_.DeviceID } })
+
+    [pscustomobject]@{
+        Date        = Get-Date
+        ComputerName = $env:COMPUTERNAME
+        OS          = [pscustomobject]@{
+            Caption = if ($os) { $os.Caption } else { '' }
+            Version = if ($os) { $os.Version } else { '' }
+            Build   = if ($os) { [int]$os.BuildNumber } else { 0 }
+            Arch    = if ($os) { $os.OSArchitecture } else { '' }
+            Install = if ($os) { $os.InstallDate } else { $null }
+            LastBoot = if ($os) { $os.LastBootUpTime } else { $null }
+            DisplayVersion = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue).DisplayVersion
+        }
+        System      = [pscustomobject]@{
+            Maker  = if ($cs) { $cs.Manufacturer } else { '' }
+            Model  = if ($cs) { $cs.Model } else { '' }
+            Laptop = if ($cs) { $cs.PCSystemType -eq 2 } else { $false }
+        }
+        CPU         = $cpuInfo
+        Board       = [pscustomobject]@{
+            Maker   = if ($bb) { "$($bb.Manufacturer)".Trim() } else { '' }
+            Product = if ($bb) { "$($bb.Product)".Trim() } else { '' }
+        }
+        BIOS        = [pscustomobject]@{
+            Vendor  = if ($bios) { $bios.Manufacturer } else { '' }
+            Version = if ($bios) { $bios.SMBIOSBIOSVersion } else { '' }
+            Date    = if ($bios) { $bios.ReleaseDate } else { $null }
+        }
+        RamModules  = $modules
+        RamSlots    = [int]$ramSlots
+        RamMaxGB    = [math]::Round($maxKB / 1MB, 0)
+        RamTotalGB  = $ramTotal
+        Gpus        = $gpus
+        Disks       = @($disks)
+        Volumes     = $vols
+        Firmware    = $fw
+        SecureBoot  = $sb
+        TpmPresent  = $tpmPresent
+        TpmVersion  = $tpmVer
+        Battery     = $battery
+        Problems    = $probs
+        PendingReboot = Test-PendingReboot
+        UptimeDays  = if ($os -and $os.LastBootUpTime) { [math]::Round(((Get-Date) - $os.LastBootUpTime).TotalDays, 1) } else { 0 }
+    }
+}
+
+function Get-DeviceErrorText {
+    param([int]$Code)
+    switch ($Code) {
+        1  { 'Périphérique mal configuré (code 1)' }
+        3  { 'Pilote endommagé ou mémoire insuffisante (code 3)' }
+        10 { 'Le périphérique ne peut pas démarrer (code 10)' }
+        12 { 'Ressources insuffisantes / conflit (code 12)' }
+        14 { 'Redémarrage nécessaire (code 14)' }
+        18 { 'Pilote à réinstaller (code 18)' }
+        19 { 'Configuration du registre corrompue (code 19)' }
+        21 { 'Périphérique en cours de suppression (code 21)' }
+        22 { 'Périphérique désactivé (code 22)' }
+        28 { 'Aucun pilote installé (code 28)' }
+        29 { 'Désactivé par le firmware/BIOS (code 29)' }
+        31 { 'Windows ne peut pas charger le pilote (code 31)' }
+        32 { 'Service du pilote désactivé (code 32)' }
+        37 { 'Échec d''initialisation du pilote (code 37)' }
+        39 { 'Pilote absent ou corrompu (code 39)' }
+        43 { 'Le périphérique a signalé un problème (code 43)' }
+        48 { 'Pilote bloqué (incompatibilité connue) (code 48)' }
+        52 { 'Signature du pilote invalide (code 52)' }
+        default { "Erreur du gestionnaire de périphériques (code $Code)" }
+    }
+}
+
+function Get-DeviceErrorFix {
+    param([int]$Code)
+    switch ($Code) {
+        22 { "Gestionnaire de périphériques > clic droit > « Activer le périphérique »." }
+        28 { "Installer le pilote : onglet « Pilotes et mises à jour » > Rechercher, ou site du fabricant." }
+        29 { "Activer le périphérique dans le BIOS/UEFI." }
+        43 { "Débrancher/rebrancher (USB), réinstaller le pilote. Pour une carte graphique : réinstallation propre du pilote (DDU), vérifier l'alimentation PCIe." }
+        14 { "Redémarrer l'ordinateur." }
+        48 { "Installer une version plus récente du pilote depuis le site du fabricant." }
+        52 { "Réinstaller un pilote signé depuis le site du fabricant ; vérifier que Secure Boot n'interdit pas ce pilote." }
+        12 { "Retirer les périphériques inutiles, mettre à jour le BIOS, désactiver les périphériques non utilisés." }
+        default { "Gestionnaire de périphériques > clic droit > « Désinstaller l'appareil » puis « Rechercher les modifications sur le matériel », ou installer le pilote du fabricant." }
+    }
+}
+
+function Test-Win11Cpu {
+    param([string]$Name)
+    if ($Name -match 'Core\(TM\) Ultra|Core Ultra') { return $true }
+    if ($Name -match 'i[3579]-(\d{4,5})') {
+        $n = $matches[1]
+        if ($n.Length -eq 5) { $gen = [int]$n.Substring(0, 2) }
+        elseif ($n -match '^1[0-4]') { $gen = [int]$n.Substring(0, 2) }
+        else { $gen = [int]$n.Substring(0, 1) }
+        return ($gen -ge 8)
+    }
+    if ($Name -match 'Ryzen\s+(Threadripper\s+)?\d?\s*(PRO\s+)?(\d)(\d{3})') {
+        $g = [int]$matches[3]
+        if ($g -ge 3) { return $true }
+        if ($g -eq 2) { return ($Name -notmatch '\b2\d{3}(G|GE|U|H)\b') }
+        return $false
+    }
+    if ($Name -match 'Ryzen.*\b(\d)\d{3}') { return ([int]$matches[1] -ge 3) }
+    return $null
+}
+
+function Get-CompatIssues {
+    param($Inv)
+    $L = New-Object System.Collections.ArrayList
+
+    # ---------- Système d'exploitation
+    $isWin10 = $Inv.OS.Build -lt 22000 -and $Inv.OS.Build -gt 0
+    $cpuOk = Test-Win11Cpu $Inv.CPU.Name
+    $tpmOk = $Inv.TpmVersion -and ($Inv.TpmVersion -like '2*')
+    $sbOk = $Inv.SecureBoot -eq 'Activé'
+    $uefi = $Inv.Firmware -eq 'UEFI'
+
+    if ($isWin10) {
+        [void]$L.Add((New-Issue 'Avertissement' 'Windows' "Windows 10 n'est plus pris en charge depuis le 14/10/2025 (plus de correctifs de sécurité hors programme ESU)." `
+            "Passer à Windows 11 si le PC est compatible (voir les points ci-dessous), sinon s'inscrire aux mises à jour de sécurité étendues (ESU)."))
+    }
+    if ($Inv.OS.Arch -and $Inv.OS.Arch -notmatch '64') {
+        [void]$L.Add((New-Issue 'Avertissement' 'Windows' 'Windows 32 bits : limité à 4 Go de RAM et incompatible avec Windows 11.' 'Réinstaller Windows en version 64 bits (sauvegarder vos données avant).'))
+    }
+
+    # Exigences Windows 11
+    if ($Inv.Firmware -eq 'Legacy') {
+        [void]$L.Add((New-Issue 'Avertissement' 'Windows 11' "Démarrage en mode BIOS hérité (Legacy/CSM) : Windows 11 exige l'UEFI." `
+            "Convertir le disque système en GPT avec « mbr2gpt /convert /allowFullOS » (en administrateur), puis dans le BIOS désactiver CSM et activer le mode UEFI."))
+    }
+    if ($Inv.TpmPresent -eq $false -or ($Inv.TpmVersion -and -not $tpmOk)) {
+        [void]$L.Add((New-Issue 'Avertissement' 'Windows 11' "TPM 2.0 absent ou désactivé (détecté : $(if ($Inv.TpmVersion) { $Inv.TpmVersion } else { 'aucun' }))." `
+            "Activer le TPM dans le BIOS : « Intel PTT » (Intel) ou « AMD fTPM » (AMD), généralement dans les menus Sécurité/Advanced."))
+    } elseif ($null -eq $Inv.TpmPresent) {
+        [void]$L.Add((New-Issue 'Info' 'Windows 11' 'État du TPM non lisible (droits administrateur nécessaires).' "Relancer l'application en administrateur, ou taper « tpm.msc » dans Exécuter (Win+R)."))
+    }
+    if ($uefi -and -not $sbOk -and $Inv.SecureBoot -ne 'Inconnu') {
+        [void]$L.Add((New-Issue 'Info' 'Sécurité' 'Secure Boot (démarrage sécurisé) désactivé.' "Activer « Secure Boot » dans le BIOS (section Boot/Sécurité). Requis par certains jeux anti-triche et recommandé par Windows 11."))
+    }
+    if ($cpuOk -eq $false) {
+        [void]$L.Add((New-Issue 'Avertissement' 'Windows 11' "Processeur probablement non pris en charge par Windows 11 : $($Inv.CPU.Name)." `
+            'Intel 8e génération ou plus récent / AMD Ryzen 2000 (Zen+) ou plus récent requis. Un remplacement processeur + carte mère est nécessaire pour un passage officiel.'))
+    }
+    if ($Inv.RamTotalGB -lt 4) {
+        [void]$L.Add((New-Issue 'Critique' 'Mémoire' "Seulement $($Inv.RamTotalGB) Go de RAM : en dessous du minimum de Windows 11 (4 Go)." 'Ajouter de la mémoire (voir le type et les emplacements libres ci-dessous).'))
+    }
+    if (-not $isWin10 -and $Inv.OS.Build -ge 22000 -and $Inv.OS.Build -lt 26100) {
+        [void]$L.Add((New-Issue 'Info' 'Windows' "Version de Windows 11 ancienne ($($Inv.OS.DisplayVersion), build $($Inv.OS.Build))." 'Installer la dernière version via Windows Update (« Paramètres > Windows Update »).'))
+    }
+
+    # ---------- Mémoire
+    $mods = @($Inv.RamModules)
+    if ($mods.Count -gt 0) {
+        $types = @($mods | Select-Object -ExpandProperty Type -Unique)
+        $caps  = @($mods | Select-Object -ExpandProperty CapacityGB -Unique)
+        $speeds = @($mods | Select-Object -ExpandProperty Speed -Unique)
+        $parts = @($mods | Where-Object { $_.Part } | Select-Object -ExpandProperty Part -Unique)
+        $memType = $types[0]
+
+        if ($types.Count -gt 1) {
+            [void]$L.Add((New-Issue 'Critique' 'Mémoire' "Types de mémoire mélangés détectés : $($types -join ', ')." 'Utiliser uniquement le type supporté par la carte mère (les DDR4 et DDR5 ne sont pas interchangeables).'))
+        }
+        if ($mods.Count -eq 1 -and -not $Inv.System.Laptop) {
+            [void]$L.Add((New-Issue 'Avertissement' 'Mémoire' 'Une seule barrette installée : la mémoire fonctionne en simple canal (jusqu''à -30 % de performances, surtout en jeu et avec la puce graphique intégrée).' `
+                "Ajouter une seconde barrette identique ($($mods[0].CapacityGB) Go $memType) pour passer en double canal, ou acheter un kit 2 barrettes."))
+        } elseif ($mods.Count -eq 1) {
+            [void]$L.Add((New-Issue 'Info' 'Mémoire' 'Une seule barrette détectée (simple canal).' 'Si le portable a un emplacement libre, ajouter une barrette identique améliore les performances.'))
+        }
+        if ($mods.Count -ge 2) {
+            $letters = @($mods | ForEach-Object { Get-ChannelLetter ("$($_.Bank) $($_.Slot)") })
+            if (($letters | Where-Object { $_ }).Count -eq $mods.Count -and @($letters | Select-Object -Unique).Count -eq 1 -and $mods.Count -eq 2) {
+                [void]$L.Add((New-Issue 'Avertissement' 'Mémoire' "Les 2 barrettes semblent installées sur le même canal ($($mods[0].Slot) et $($mods[1].Slot)) : le double canal n'est pas actif." `
+                    'Installer les barrettes dans les emplacements recommandés par le manuel de la carte mère (en général A2 et B2, les 2e et 4e en partant du processeur).'))
+            }
+        }
+        if ($caps.Count -gt 1) {
+            [void]$L.Add((New-Issue 'Avertissement' 'Mémoire' "Barrettes de capacités différentes ($(($caps | ForEach-Object { "$_ Go" }) -join ' / ')) : le double canal n'est que partiel." 'Pour des performances optimales, utiliser des barrettes identiques (idéalement un kit).'))
+        }
+        if ($speeds.Count -gt 1 -or $parts.Count -gt 1) {
+            [void]$L.Add((New-Issue 'Avertissement' 'Mémoire' "Barrettes de modèles ou vitesses différents (références : $($parts -join ', ')). Toutes tournent à la vitesse de la plus lente et peuvent provoquer des instabilités (écrans bleus) avec XMP/EXPO." `
+                "En cas de plantages : désactiver XMP/EXPO ou remplacer par un kit identique. Tester la mémoire avec l'outil « Diagnostic de mémoire Windows » (onglet Réparations)."))
+        }
+
+        $conf = ($mods | Measure-Object -Property Configured -Minimum).Minimum
+        $rated = ($mods | Measure-Object -Property Speed -Maximum).Maximum
+        $partSpeed = 0
+        $KnownSpeeds = 2400, 2666, 2933, 3000, 3200, 3466, 3600, 3733, 3800, 4000, 4400, 4800, 5200, 5600, 6000, 6200, 6400, 6600, 6800, 7200, 7600, 8000, 8200
+        foreach ($p in $parts) {
+            foreach ($mt in [regex]::Matches($p, '(?<!\d)(\d{4})(?!\d)')) {
+                $v = [int]$mt.Groups[1].Value
+                if ($KnownSpeeds -contains $v -and $v -gt $partSpeed) { $partSpeed = $v }
+            }
+        }
+        if ($conf -gt 0) {
+            if ($rated -gt $conf + 100) {
+                [void]$L.Add((New-Issue 'Avertissement' 'Mémoire' "La mémoire tourne à $conf MT/s alors que les barrettes annoncent $rated MT/s." `
+                    "Activer le profil XMP (Intel) ou EXPO/DOCP (AMD) dans le BIOS (souvent sur la page d'accueil, « A-XMP », « Extreme Memory Profile » ou « AI Overclock Tuner »)."))
+            } elseif ($partSpeed -gt $conf + 200) {
+                [void]$L.Add((New-Issue 'Avertissement' 'Mémoire' "La référence des barrettes indique $partSpeed MT/s, mais elles tournent à $conf MT/s (vitesse de base)." `
+                    'Activer le profil XMP / EXPO / DOCP dans le BIOS pour obtenir la vitesse prévue.'))
+            } elseif (($memType -eq 'DDR4' -and $conf -le 2400) -or ($memType -eq 'DDR5' -and $conf -le 4800)) {
+                [void]$L.Add((New-Issue 'Info' 'Mémoire' "Mémoire $memType à $conf MT/s (vitesse de base JEDEC)." 'Si votre kit est vendu pour une fréquence plus élevée, activer XMP / EXPO dans le BIOS.'))
+            }
+        }
+        if ($Inv.RamTotalGB -lt 8 -and $Inv.RamTotalGB -ge 4) {
+            [void]$L.Add((New-Issue 'Avertissement' 'Mémoire' "$($Inv.RamTotalGB) Go de RAM : insuffisant pour un usage confortable en 2026." "Passer à 16 Go minimum ($memType, idéalement 2 barrettes identiques)."))
+        } elseif ($Inv.RamTotalGB -lt 15 -and $Inv.RamTotalGB -ge 8) {
+            [void]$L.Add((New-Issue 'Info' 'Mémoire' "$($Inv.RamTotalGB) Go de RAM : correct en bureautique, juste pour le jeu ou le montage." "16 à 32 Go sont recommandés pour le jeu et la création ($memType)."))
+        }
+        if ($Inv.RamSlots -gt 0) {
+            $free = $Inv.RamSlots - $mods.Count
+            $maxTxt = if ($Inv.RamMaxGB -gt 0) { " (maximum annoncé par la carte mère : $($Inv.RamMaxGB) Go)" } else { '' }
+            [void]$L.Add((New-Issue 'Info' 'Évolution' "Mémoire : $($mods.Count) emplacement(s) utilisé(s) sur $($Inv.RamSlots), type $memType$maxTxt." `
+                $(if ($free -gt 0) { "Évolution possible : ajouter des barrettes $memType identiques aux actuelles ($($mods[0].Part))." } else { "Pour évoluer, remplacer les barrettes par un kit de plus grande capacité ($memType)." })))
+        }
+    }
+
+    # ---------- Carte graphique
+    foreach ($g in $Inv.Gpus) {
+        if ($g.Name -match 'Microsoft Basic Display|Carte graphique de base Microsoft|Standard VGA') {
+            [void]$L.Add((New-Issue 'Critique' 'Carte graphique' "Pilote graphique générique Microsoft utilisé ($($g.Name)) : aucune accélération 3D, résolution limitée." `
+                'Installer le pilote du fabricant (NVIDIA / AMD / Intel), voir l''onglet « Pilotes et mises à jour ».'))
+            continue
+        }
+        if ($g.ErrorCode -and $g.ErrorCode -ne 0) {
+            [void]$L.Add((New-Issue 'Critique' 'Carte graphique' "$($g.Name) : $(Get-DeviceErrorText $g.ErrorCode)" (Get-DeviceErrorFix 43)))
+        }
+        if ($g.DriverDate -and $g.DriverDate -lt (Get-Date).AddMonths(-12) -and $g.Name -notmatch 'Virtual|Remote|Parsec|Meta') {
+            [void]$L.Add((New-Issue 'Avertissement' 'Carte graphique' "Pilote de $($g.Name) daté du $($g.DriverDate.ToString('dd/MM/yyyy')) (plus d'un an)." `
+                'Mettre à jour le pilote : NVIDIA App, AMD Software Adrenalin ou Intel Driver & Support Assistant.'))
+        }
+    }
+    if (@($Inv.Gpus).Count -eq 0) {
+        [void]$L.Add((New-Issue 'Critique' 'Carte graphique' 'Aucune carte graphique détectée.' 'Vérifier le gestionnaire de périphériques et installer le pilote graphique.'))
+    }
+
+    # ---------- Stockage
+    foreach ($d in $Inv.Disks) {
+        $name = "Disque $($d.Num) « $($d.Name) » ($($d.SizeGB) Go)"
+        if ($d.Health -in 'Unhealthy', 'Warning' -or $d.Smart -eq 'Pred Fail') {
+            [void]$L.Add((New-Issue 'Critique' 'Stockage' "$name : état de santé « $($d.Health) » / SMART « $($d.Smart) ». Risque de panne." `
+                'SAUVEGARDER IMMÉDIATEMENT vos données puis remplacer le disque.'))
+        }
+        if ($d.ReadErr -gt 0) {
+            [void]$L.Add((New-Issue 'Critique' 'Stockage' "$name : $($d.ReadErr) erreur(s) de lecture non corrigée(s)." 'Sauvegarder les données, lancer une vérification du disque (onglet Réparations) et prévoir le remplacement.'))
+        }
+        if ($d.Wear -ge 80) {
+            [void]$L.Add((New-Issue 'Avertissement' 'Stockage' "$name : usure du SSD à $($d.Wear) %." 'Prévoir le remplacement du SSD et sauvegarder régulièrement.'))
+        }
+        if ($d.Temp -and $d.Temp -ge 65) {
+            [void]$L.Add((New-Issue 'Avertissement' 'Stockage' "$name : température élevée ($($d.Temp) °C)." 'Améliorer la ventilation du boîtier, ajouter un dissipateur sur le SSD M.2.'))
+        }
+        if ($d.IsSystem -and $d.Media -eq 'HDD') {
+            [void]$L.Add((New-Issue 'Avertissement' 'Stockage' "Windows est installé sur un disque dur mécanique ($($d.Name)) : démarrage et ouverture des programmes très lents." `
+                'Remplacer par un SSD (SATA ou NVMe selon la carte mère) : c''est l''amélioration la plus visible pour un PC ancien.'))
+        }
+        if ($d.Bus -eq 'USB' -and $d.IsSystem) {
+            [void]$L.Add((New-Issue 'Info' 'Stockage' 'Windows démarre depuis un disque USB.' 'Pour de meilleures performances, installer Windows sur un disque interne.'))
+        }
+    }
+    foreach ($v in $Inv.Volumes) {
+        $isSys = $v.Letter -eq $env:SystemDrive
+        if ($v.FreePct -lt 10 -or ($isSys -and $v.FreeGB -lt 15)) {
+            $sev = if ($isSys -and ($v.FreePct -lt 5 -or $v.FreeGB -lt 8)) { 'Critique' } else { 'Avertissement' }
+            [void]$L.Add((New-Issue $sev 'Stockage' "Lecteur $($v.Letter) presque plein : $($v.FreeGB) Go libres sur $($v.SizeGB) Go ($($v.FreePct) %)." `
+                'Nettoyer les fichiers temporaires (onglet Réparations), désinstaller les programmes inutiles, déplacer photos/vidéos sur un autre disque.'))
+        }
+    }
+
+    # ---------- Périphériques
+    foreach ($p in $Inv.Problems) {
+        if ($p.Class -eq 'Display') { continue }  # déjà traité
+        $sev = if ($p.Code -eq 22) { 'Info' } else { 'Avertissement' }
+        [void]$L.Add((New-Issue $sev 'Périphériques' "$($p.Name) : $(Get-DeviceErrorText $p.Code)" (Get-DeviceErrorFix $p.Code)))
+    }
+
+    # ---------- BIOS
+    if ($Inv.BIOS.Date -and $Inv.BIOS.Date -lt (Get-Date).AddYears(-3)) {
+        [void]$L.Add((New-Issue 'Info' 'BIOS' "BIOS daté du $($Inv.BIOS.Date.ToString('dd/MM/yyyy')) (version $($Inv.BIOS.Version))." `
+            "Vérifier sur le site de $($Inv.Board.Maker) s'il existe une mise à jour (stabilité, sécurité, compatibilité processeurs/mémoire). Ne jamais couper le courant pendant la mise à jour."))
+    }
+
+    # ---------- Batterie
+    if ($Inv.Battery) {
+        if ($Inv.Battery.WearPct -ge 40) {
+            [void]$L.Add((New-Issue 'Avertissement' 'Batterie' "Batterie usée à $($Inv.Battery.WearPct) % ($($Inv.Battery.FullWh) Wh sur $($Inv.Battery.DesignWh) Wh d'origine)." 'Remplacer la batterie. Rapport détaillé : onglet Réparations > Rapport de batterie.'))
+        } elseif ($Inv.Battery.WearPct -ge 20) {
+            [void]$L.Add((New-Issue 'Info' 'Batterie' "Batterie usée à $($Inv.Battery.WearPct) %." 'Normal après quelques années. Éviter de la laisser longtemps à 100 % ou à 0 %.'))
+        }
+    }
+
+    # ---------- Divers
+    if ($Inv.PendingReboot) {
+        [void]$L.Add((New-Issue 'Avertissement' 'Windows' 'Un redémarrage est en attente (mises à jour ou pilotes).' 'Redémarrer l''ordinateur (« Redémarrer » et non « Arrêter »).'))
+    }
+    if ($Inv.UptimeDays -gt 14) {
+        [void]$L.Add((New-Issue 'Info' 'Windows' "Le PC n'a pas redémarré depuis $($Inv.UptimeDays) jours (le démarrage rapide fait qu'« Arrêter » ne compte pas)." 'Redémarrer de temps en temps libère la mémoire et termine l''installation des mises à jour.'))
+    }
+    if ($Inv.CPU.Virt -eq $false) {
+        [void]$L.Add((New-Issue 'Info' 'Processeur' 'Virtualisation désactivée dans le BIOS.' 'À activer (Intel VT-x / AMD SVM) seulement si vous utilisez des machines virtuelles, WSL ou l''émulateur Android.'))
+    }
+
+    if ($L.Count -eq 0 -or -not ($L | Where-Object { $_.Gravite -in 'Critique', 'Avertissement' })) {
+        [void]$L.Add((New-Issue 'OK' 'Général' 'Aucun problème de compatibilité important détecté.' '-'))
+    }
+    @($L | Sort-Object { $SevOrder[$_.Gravite] }, Categorie)
+}
+
+# ---------------------------------------------------------------- Journaux
+function Get-BugcheckInfo {
+    param([string]$Hex)
+    $h = $Hex.ToLower() -replace '^0x0*', '0x'
+    $map = @{
+        '0x124' = 'WHEA_UNCORRECTABLE_ERROR : erreur matérielle (overclocking/XMP instable, tension, alimentation, surchauffe, processeur).'
+        '0x1a'  = 'MEMORY_MANAGEMENT : souvent la RAM (barrette défectueuse ou XMP instable).'
+        '0x50'  = 'PAGE_FAULT_IN_NONPAGED_AREA : pilote défectueux ou RAM.'
+        '0xd1'  = 'DRIVER_IRQL_NOT_LESS_OR_EQUAL : pilote défectueux (souvent réseau, audio ou antivirus).'
+        '0xa'   = 'IRQL_NOT_LESS_OR_EQUAL : pilote ou RAM.'
+        '0x3b'  = 'SYSTEM_SERVICE_EXCEPTION : pilote (graphique souvent) ou fichiers système.'
+        '0x7e'  = 'SYSTEM_THREAD_EXCEPTION_NOT_HANDLED : pilote défectueux.'
+        '0x116' = 'VIDEO_TDR_FAILURE : la carte graphique ne répond plus (pilote, overclocking, alimentation, surchauffe GPU).'
+        '0x117' = 'VIDEO_TDR_TIMEOUT : carte graphique (pilote/surchauffe).'
+        '0x133' = 'DPC_WATCHDOG_VIOLATION : pilote de stockage ou firmware du SSD.'
+        '0xef'  = 'CRITICAL_PROCESS_DIED : fichiers système corrompus ou disque défaillant.'
+        '0x9f'  = 'DRIVER_POWER_STATE_FAILURE : pilote lors de la mise en veille/réveil.'
+        '0x139' = 'KERNEL_SECURITY_CHECK_FAILURE : pilote incompatible ou RAM.'
+        '0x101' = 'CLOCK_WATCHDOG_TIMEOUT : processeur instable (overclocking, tension, BIOS).'
+        '0x7a'  = 'KERNEL_DATA_INPAGE_ERROR : disque ou câble défaillant.'
+        '0x77'  = 'KERNEL_STACK_INPAGE_ERROR : disque ou RAM.'
+        '0xc2'  = 'BAD_POOL_CALLER : pilote défectueux.'
+        '0x19'  = 'BAD_POOL_HEADER : pilote ou RAM.'
+        '0x3d'  = 'INTERRUPT_EXCEPTION_NOT_HANDLED : pilote.'
+        '0x1e'  = 'KMODE_EXCEPTION_NOT_HANDLED : pilote ou RAM.'
+        '0x154' = 'UNEXPECTED_STORE_EXCEPTION : disque/SSD ou pilote de stockage.'
+        '0x9c'  = 'MACHINE_CHECK_EXCEPTION : erreur matérielle (processeur/alimentation).'
+        '0xc000021a' = 'Erreur critique du système (fichiers système).'
+    }
+    if ($map.ContainsKey($h)) { return $map[$h] }
+    return 'Code d''arrêt peu courant : rechercher ce code sur le site de Microsoft (« bug check code reference »).'
+}
+
+$KnownEvents = @{
+    'Microsoft-Windows-Kernel-Power|41' = @('Critique', 'Redémarrage brutal sans arrêt propre (coupure, plantage ou alimentation).',
+        'Si ce n''est pas une coupure de courant : vérifier l''alimentation (PSU), les températures, désactiver l''overclocking/XMP pour tester, mettre à jour BIOS et pilotes.')
+    'EventLog|6008' = @('Avertissement', 'Arrêt inattendu du système.', 'Voir les autres erreurs à la même heure (écran bleu, alimentation, surchauffe).')
+    'Microsoft-Windows-WER-SystemErrorReporting|1001' = @('Critique', 'Écran bleu (BSOD).', 'Voir le code d''arrêt ci-dessous ; mettre à jour les pilotes, tester la RAM, lancer SFC/DISM.')
+    'BugCheck|1001' = @('Critique', 'Écran bleu (BSOD).', 'Voir le code d''arrêt ; mettre à jour les pilotes, tester la RAM, lancer SFC/DISM.')
+    'Microsoft-Windows-WHEA-Logger|1'  = @('Critique', 'Erreur matérielle fatale signalée par le processeur.', 'Désactiver overclocking/undervolt/XMP, mettre à jour le BIOS, vérifier l''alimentation et les températures.')
+    'Microsoft-Windows-WHEA-Logger|17' = @('Avertissement', 'Erreur PCI Express corrigée (carte graphique, SSD NVMe ou port PCIe).', 'Mettre à jour BIOS et chipset ; réinstaller la carte dans son slot ; dans les options d''alimentation, régler « Gestion de l''alimentation de l''état de lien » (PCI Express) sur « Désactivé ».')
+    'Microsoft-Windows-WHEA-Logger|18' = @('Critique', 'Erreur matérielle fatale du processeur (Machine Check).', 'Retirer overclocking/undervolt, réinitialiser le BIOS, mettre à jour le BIOS, vérifier refroidissement et alimentation.')
+    'Microsoft-Windows-WHEA-Logger|19' = @('Avertissement', 'Erreur matérielle corrigée (processeur/cache).', 'Souvent due à un overclocking ou une mémoire instable : désactiver XMP/EXPO ou l''undervolt pour tester.')
+    'Microsoft-Windows-WHEA-Logger|47' = @('Avertissement', 'Erreur mémoire corrigée (RAM).', 'Tester la mémoire (onglet Réparations > Diagnostic mémoire) ; réduire la fréquence XMP/EXPO.')
+    'disk|7'   = @('Critique', 'Secteur défectueux sur un disque.', 'SAUVEGARDER les données, vérifier le disque (CHKDSK) et prévoir son remplacement.')
+    'disk|51'  = @('Avertissement', 'Erreur d''accès au disque pendant une opération de pagination.', 'Vérifier/changer le câble SATA, mettre à jour le firmware du disque, vérifier sa santé.')
+    'disk|153' = @('Avertissement', 'Opérations disque réessayées (délais d''attente).', 'Câble SATA, port, firmware du SSD ou disque en fin de vie.')
+    'disk|11'  = @('Critique', 'Erreur du contrôleur de disque.', 'Vérifier les câbles et la santé du disque ; mettre à jour les pilotes du chipset/stockage.')
+    'Ntfs|55'  = @('Critique', 'Système de fichiers corrompu.', 'Lancer « Planifier CHKDSK complet » dans l''onglet Réparations puis redémarrer.')
+    'Ntfs|98'  = @('Avertissement', 'Volume nécessitant une vérification.', 'Lancer une vérification du disque (CHKDSK).')
+    'Microsoft-Windows-Ntfs|55' = @('Critique', 'Système de fichiers corrompu.', 'Lancer « Planifier CHKDSK complet » dans l''onglet Réparations puis redémarrer.')
+    'Microsoft-Windows-Ntfs|98' = @('Avertissement', 'Volume nécessitant une vérification.', 'Lancer une vérification du disque (CHKDSK).')
+    'storahci|129' = @('Avertissement', 'Réinitialisation du contrôleur SATA (le disque ne répondait plus).', 'Câble SATA, firmware du SSD, pilote chipset ; désactiver la mise en veille des disques.')
+    'stornvme|129' = @('Avertissement', 'Réinitialisation du SSD NVMe (il ne répondait plus).', 'Mettre à jour le firmware du SSD et le BIOS ; vérifier la température du SSD.')
+    'stornvme|11'  = @('Critique', 'Erreur du contrôleur NVMe.', 'Firmware du SSD, BIOS, réinstallation du SSD dans son slot M.2.')
+    'Display|4101' = @('Avertissement', 'Le pilote graphique a cessé de répondre puis a été récupéré (TDR).', 'Réinstallation propre du pilote graphique (DDU), retirer l''overclocking GPU, vérifier alimentation et températures.')
+    'nvlddmkm|13'  = @('Avertissement', 'Erreur du pilote NVIDIA.', 'Mettre à jour ou réinstaller proprement le pilote NVIDIA ; retirer l''overclocking.')
+    'nvlddmkm|14'  = @('Avertissement', 'Erreur du pilote NVIDIA.', 'Mettre à jour ou réinstaller proprement le pilote NVIDIA.')
+    'nvlddmkm|153' = @('Avertissement', 'Réinitialisation du GPU NVIDIA.', 'Pilote NVIDIA, alimentation, températures.')
+    'amdkmdag|*'   = @('Avertissement', 'Erreur du pilote graphique AMD.', 'Mettre à jour ou réinstaller proprement AMD Software Adrenalin.')
+    'Microsoft-Windows-WindowsUpdateClient|20' = @('Avertissement', 'Échec d''installation d''une mise à jour Windows.', 'Onglet Réparations : « Réinitialiser Windows Update » puis « DISM » et réessayer.')
+    'Microsoft-Windows-Kernel-Processor-Power|37' = @('Avertissement', 'Processeur bridé par le firmware (souvent surchauffe).', 'Dépoussiérer, vérifier le ventirad, remplacer la pâte thermique ; vérifier le mode d''alimentation.')
+    'Microsoft-Windows-Resource-Exhaustion-Detector|2004' = @('Avertissement', 'Mémoire virtuelle presque épuisée.', 'Un programme consomme trop de mémoire (fuite) : le repérer dans le Gestionnaire des tâches ; augmenter la RAM ou le fichier d''échange.')
+    'Microsoft-Windows-Kernel-PnP|219' = @('Info', 'Un pilote n''a pas pu se charger au démarrage.', 'Souvent sans gravité ; vérifier les périphériques en erreur dans l''onglet Pilotes.')
+    'volmgr|161' = @('Avertissement', 'Impossible d''écrire le fichier de vidage mémoire (écran bleu).', 'Vérifier l''espace disque et la taille du fichier d''échange.')
+    'volmgr|46'  = @('Info', 'Vidage mémoire non initialisé.', 'Vérifier les paramètres du fichier d''échange.')
+    'Service Control Manager|7000' = @('Info', 'Un service n''a pas pu démarrer.', 'Si un logiciel ne fonctionne plus, le réinstaller ; sinon généralement sans gravité.')
+    'Service Control Manager|7009' = @('Info', 'Un service a dépassé le délai de démarrage.', 'Souvent sans gravité si cela reste occasionnel.')
+    'Service Control Manager|7023' = @('Info', 'Un service s''est terminé avec une erreur.', 'Généralement sans gravité si occasionnel.')
+    'Service Control Manager|7031' = @('Avertissement', 'Un service s''est arrêté de façon inattendue.', 'Mettre à jour/réinstaller le logiciel concerné ; lancer SFC si cela concerne un service Windows.')
+    'Service Control Manager|7034' = @('Avertissement', 'Un service s''est arrêté de façon inattendue.', 'Mettre à jour/réinstaller le logiciel concerné.')
+    'Microsoft-Windows-DistributedCOM|10016' = @('Info', 'Avertissement DCOM de permissions (bénin).', 'Aucune action : erreur connue et sans conséquence.')
+    'Microsoft-Windows-DNS-Client|1014' = @('Info', 'Délai de résolution DNS dépassé.', 'Si la connexion est instable : onglet Réparations > Réparer le réseau ; essayer un autre DNS.')
+    'Tcpip|4199' = @('Avertissement', 'Conflit d''adresse IP sur le réseau.', 'Redémarrer la box/routeur ; onglet Réparations > Réparer le réseau.')
+    'e1dexpress|27' = @('Info', 'Carte réseau Intel déconnectée.', 'Câble/box ; mettre à jour le pilote réseau ; désactiver « Energy Efficient Ethernet ».')
+    'e1iexpress|27' = @('Info', 'Carte réseau Intel déconnectée.', 'Câble/box ; mettre à jour le pilote réseau.')
+    'Netwtw10|7021' = @('Info', 'Erreur de la carte Wi-Fi Intel.', 'Mettre à jour le pilote Wi-Fi depuis le site d''Intel.')
+    'Netwtw14|7021' = @('Info', 'Erreur de la carte Wi-Fi Intel.', 'Mettre à jour le pilote Wi-Fi depuis le site d''Intel.')
+    'Application Error|1000' = @('Avertissement', 'Plantage d''application.', 'Mettre à jour ou réinstaller l''application ; si de nombreuses applications plantent : tester la RAM et lancer SFC/DISM.')
+    'Application Hang|1002' = @('Info', 'Application figée (ne répondait plus).', 'Mettre à jour l''application ; vérifier l''espace disque et la RAM disponible.')
+}
+
+function Get-LogAnalysis {
+    param([int]$Days = 7)
+    $start = (Get-Date).AddDays(-$Days)
+    $evs = New-Object System.Collections.ArrayList
+    foreach ($q in @(
+            @{ LogName = 'System';      Level = 1, 2, 3; StartTime = $start },
+            @{ LogName = 'Application'; Level = 1, 2;    StartTime = $start })) {
+        try { foreach ($e in (Get-WinEvent -FilterHashtable $q -MaxEvents 6000 -ErrorAction Stop)) { [void]$evs.Add($e) } } catch { }
+    }
+
+    $rows = New-Object System.Collections.ArrayList
+    $bsods = New-Object System.Collections.ArrayList
+    $groups = $evs | Group-Object { "$($_.ProviderName)|$($_.Id)" }
+
+    foreach ($g in $groups) {
+        $first = $g.Group | Sort-Object TimeCreated -Descending | Select-Object -First 1
+        $key = $g.Name
+        $known = $null
+        if ($KnownEvents.ContainsKey($key)) { $known = $KnownEvents[$key] }
+        elseif ($KnownEvents.ContainsKey("$($first.ProviderName)|*")) { $known = $KnownEvents["$($first.ProviderName)|*"] }
+
+        if (-not $known -and $first.Level -eq 3) { continue }  # avertissements non répertoriés : ignorés (bruit)
+
+        $msg = "$($first.Message)"
+        $short = ($msg -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+        if ($short.Length -gt 220) { $short = $short.Substring(0, 220) + '…' }
+
+        if ($key -eq 'Application Error|1000') {
+            # Regroupe par application
+            foreach ($ag in ($g.Group | Group-Object { try { "$($_.Properties[0].Value)" } catch { '?' } } | Sort-Object Count -Descending | Select-Object -First 6)) {
+                $last = $ag.Group | Sort-Object TimeCreated -Descending | Select-Object -First 1
+                $sev = if ($ag.Count -ge 3) { 'Avertissement' } else { 'Info' }
+                [void]$rows.Add([pscustomobject]@{ Icone = $SevIcon[$sev]; Gravite = $sev; Source = 'Application Error'; Id = 1000
+                    Nombre = $ag.Count; Derniere = $last.TimeCreated.ToString('dd/MM HH:mm')
+                    Diagnostic = "Plantage de l'application « $($ag.Name) »."; Solution = $known[2]; Message = "$($last.Message)" })
+            }
+            continue
+        }
+
+        if ($known) { $sev = $known[0]; $diag = $known[1]; $sol = $known[2] }
+        else {
+            $sev = if ($first.Level -eq 1) { 'Avertissement' } else { 'Info' }
+            $diag = "Erreur non répertoriée : $short"
+            $sol = 'Double-cliquer pour lire le message complet ; si elle se répète souvent, rechercher « source + ID » sur le site de Microsoft.'
+        }
+
+        # Écrans bleus : extraire les codes d'arrêt
+        if ($key -match '\|1001$' -and $first.ProviderName -match 'WER-SystemErrorReporting|BugCheck') {
+            foreach ($e in $g.Group) {
+                if ("$($e.Message)" -match '0x[0-9a-fA-F]{8}') { [void]$bsods.Add([pscustomobject]@{ Date = $e.TimeCreated; Code = $matches[0] }) }
+            }
+        }
+        if ($key -eq 'Microsoft-Windows-Kernel-Power|41') {
+            foreach ($e in $g.Group) {
+                try { $bc = [int64]$e.Properties[0].Value } catch { $bc = 0 }
+                if ($bc -ne 0) { [void]$bsods.Add([pscustomobject]@{ Date = $e.TimeCreated; Code = ('0x{0:X8}' -f $bc) }) }
+            }
+        }
+
+        # Atténuation : quelques occurrences isolées de messages bénins
+        if ($sev -eq 'Info' -and $g.Count -lt 3 -and -not $known) { continue }
+
+        [void]$rows.Add([pscustomobject]@{
+            Icone = $SevIcon[$sev]; Gravite = $sev; Source = $first.ProviderName; Id = $first.Id; Nombre = $g.Count
+            Derniere = $first.TimeCreated.ToString('dd/MM HH:mm'); Diagnostic = $diag; Solution = $sol; Message = $msg
+        })
+    }
+
+    # Synthèse écrans bleus (un même plantage est souvent journalisé deux fois : 41 + 1001)
+    $uniq = New-Object System.Collections.ArrayList
+    foreach ($b in ($bsods | Sort-Object Date)) {
+        $dup = $uniq | Where-Object { $_.Code -eq $b.Code -and [math]::Abs(($_.Date - $b.Date).TotalMinutes) -lt 10 }
+        if (-not $dup) { [void]$uniq.Add($b) }
+    }
+    $bsods = $uniq
+    $codes = $bsods | Group-Object Code
+    foreach ($c in $codes) {
+        $last = ($c.Group | Sort-Object Date -Descending | Select-Object -First 1).Date
+        [void]$rows.Add([pscustomobject]@{
+            Icone = $SevIcon['Critique']; Gravite = 'Critique'; Source = 'Écran bleu'; Id = $c.Name; Nombre = $c.Count
+            Derniere = $last.ToString('dd/MM HH:mm'); Diagnostic = "Code d'arrêt $($c.Name) : $(Get-BugcheckInfo $c.Name)"
+            Solution = 'Analyser les fichiers C:\Windows\Minidump avec WinDbg (Microsoft Store) ou BlueScreenView pour identifier le pilote en cause.'
+            Message = ''
+        })
+    }
+
+    $dumps = @()
+    try { $dumps = @(Get-ChildItem "$env:SystemRoot\Minidump\*.dmp" -ErrorAction Stop | Where-Object { $_.LastWriteTime -ge $start }) } catch { }
+
+    if ($rows.Count -eq 0) {
+        [void]$rows.Add([pscustomobject]@{ Icone = $SevIcon['OK']; Gravite = 'OK'; Source = '-'; Id = ''; Nombre = 0; Derniere = ''
+            Diagnostic = "Aucune erreur significative sur les $Days derniers jours."; Solution = '-'; Message = '' })
+    }
+
+    $sorted = @($rows | Sort-Object { $SevOrder[$_.Gravite] }, @{ Expression = { [int]$_.Nombre }; Descending = $true })
+    [pscustomobject]@{
+        Rows      = $sorted
+        Total     = $evs.Count
+        Critical  = @($sorted | Where-Object { $_.Gravite -eq 'Critique' }).Count
+        Warnings  = @($sorted | Where-Object { $_.Gravite -eq 'Avertissement' }).Count
+        Bsod      = $bsods.Count
+        Dumps     = $dumps.Count
+        Days      = $Days
+    }
+}
+
+# ---------------------------------------------------------------- Pilotes
+function Get-DriverReport {
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($p in (Get-SafeCim Win32_PnPEntity -Filter 'ConfigManagerErrorCode <> 0')) {
+        if ($p.ConfigManagerErrorCode -in 24, 45) { continue }
+        $sev = if ($p.ConfigManagerErrorCode -eq 22) { 'Info' } else { 'Critique' }
+        [void]$rows.Add([pscustomobject]@{ Icone = $SevIcon[$sev]; Gravite = $sev
+            Peripherique = $(if ($p.Name) { $p.Name } else { $p.DeviceID }); Classe = $p.PNPClass; Fournisseur = $p.Manufacturer
+            Version = ''; Date = ''; Remarque = "$(Get-DeviceErrorText $p.ConfigManagerErrorCode) - $(Get-DeviceErrorFix $p.ConfigManagerErrorCode)" })
+    }
+    $classes = 'DISPLAY', 'NET', 'MEDIA', 'SCSIADAPTER', 'HDC', 'BLUETOOTH', 'SYSTEM', 'USB', 'IMAGE', 'CAMERA', 'BIOMETRIC', 'MONITOR', 'PRINTER'
+    $seen = @{}
+    $drv = Get-SafeCim Win32_PnPSignedDriver | Where-Object { $_.DeviceName -and $_.DeviceClass -and ($classes -contains $_.DeviceClass) }
+    foreach ($d in $drv) {
+        $isMs = "$($d.DriverProviderName)" -match '^Microsoft'
+        if ($isMs -and $d.DeviceClass -ne 'DISPLAY') { continue }   # pilotes génériques Windows : non listés
+        $k = "$($d.DeviceName)|$($d.DriverVersion)"
+        if ($seen.ContainsKey($k)) { continue }
+        $seen[$k] = 1
+        $date = $d.DriverDate
+        $age = if ($date) { ((Get-Date) - $date).TotalDays / 365.25 } else { 0 }
+        $sev = 'OK'; $rem = 'À jour ou récent'
+        if ($d.DeviceClass -eq 'DISPLAY' -and $isMs) { $sev = 'Critique'; $rem = 'Pilote graphique générique : installer le pilote du fabricant.' }
+        elseif ($d.DeviceClass -eq 'DISPLAY' -and $age -gt 1) { $sev = 'Avertissement'; $rem = 'Pilote graphique de plus d''un an : mise à jour conseillée.' }
+        elseif ($age -gt 3) { $sev = 'Avertissement'; $rem = 'Pilote de plus de 3 ans : vérifier sur le site du fabricant.' }
+        elseif ($age -gt 1.5) { $sev = 'Info'; $rem = 'Pilote de plus de 18 mois.' }
+        [void]$rows.Add([pscustomobject]@{ Icone = $SevIcon[$sev]; Gravite = $sev; Peripherique = $d.DeviceName; Classe = $d.DeviceClass
+            Fournisseur = $d.DriverProviderName; Version = $d.DriverVersion
+            Date = $(if ($date) { $date.ToString('dd/MM/yyyy') } else { '' }); Remarque = $rem })
+    }
+    @($rows | Sort-Object { $SevOrder[$_.Gravite] }, Classe, Peripherique)
+}
+
+# ---------------------------------------------------------------- Windows Update
+function Search-WinUpdates {
+    $session = New-Object -ComObject Microsoft.Update.Session
+    $session.ClientApplicationID = 'PC Inspecteur'
+    $searcher = $session.CreateUpdateSearcher()
+    $res = $searcher.Search("IsInstalled=0 and IsHidden=0")
+    $list = New-Object System.Collections.ArrayList
+    foreach ($u in $res.Updates) {
+        $cats = @($u.Categories | ForEach-Object { $_.Name }) -join ', '
+        [void]$list.Add([pscustomobject]@{
+            Titre  = $u.Title
+            Type   = $(if ($u.Type -eq 2) { 'Pilote' } else { 'Windows / logiciel' })
+            Categorie = $cats
+            Taille = $(if ($u.MaxDownloadSize -gt 0) { Format-Size $u.MaxDownloadSize } else { '' })
+            KB     = (@($u.KBArticleIDs) | ForEach-Object { "KB$_" }) -join ', '
+            Id     = $u.Identity.UpdateID
+        })
+    }
+    @($list | Sort-Object Type, Titre)
+}
+
+function Install-WinUpdates {
+    param([string[]]$Ids)
+    $session = New-Object -ComObject Microsoft.Update.Session
+    $session.ClientApplicationID = 'PC Inspecteur'
+    $res = $session.CreateUpdateSearcher().Search("IsInstalled=0 and IsHidden=0")
+    $coll = New-Object -ComObject Microsoft.Update.UpdateColl
+    foreach ($u in $res.Updates) {
+        if ($Ids -contains $u.Identity.UpdateID) {
+            if (-not $u.EulaAccepted) { $u.AcceptEula() }
+            [void]$coll.Add($u)
+        }
+    }
+    if ($coll.Count -eq 0) { return [pscustomobject]@{ Text = 'Aucune mise à jour à installer.'; Reboot = $false } }
+    $dl = $session.CreateUpdateDownloader(); $dl.Updates = $coll; [void]$dl.Download()
+    $inst = $session.CreateUpdateInstaller(); $inst.Updates = $coll
+    $r = $inst.Install()
+    $codes = @{ 0 = 'non démarrée'; 1 = 'en cours'; 2 = 'réussie'; 3 = 'réussie avec erreurs'; 4 = 'échec'; 5 = 'annulée' }
+    $lines = for ($i = 0; $i -lt $coll.Count; $i++) { "- $($coll.Item($i).Title) : $($codes[[int]$r.GetUpdateResult($i).ResultCode])" }
+    [pscustomobject]@{ Text = ($lines -join "`n"); Reboot = [bool]$r.RebootRequired }
+}
+
+} # fin $CoreScript
+
+. $CoreScript
+
+# ===========================================================================
+#  CONFIGURATEUR DE PC
+# ===========================================================================
+$DbPath = Join-Path $ScriptDir 'composants.json'
+$script:Db = $null
+try { $script:Db = Get-Content -Path $DbPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
+
+$NoGpu = [pscustomobject]@{ id = 'none'; name = 'Aucune (graphique intégré au processeur)'; brand = ''; vram = 0; power = 0; length = 0; price = 0; score = 0 }
+$StockCooler = [pscustomobject]@{ id = 'stock'; name = 'Ventirad fourni avec le processeur'; sockets = @(); tdpMax = 0; height = 0; price = 0 }
+
+function Get-UsageProfile {
+    param([string]$Usage, [int]$Budget)
+    switch ($Usage) {
+        'Gaming'      { @{ wGame = 0.25; wMulti = 0.0;  wGpu = 0.75; ram = $(if ($Budget -ge 900) { 32 } else { 16 }); needGpu = $true } }
+        'Bureautique' { @{ wGame = 0.3;  wMulti = 0.6;  wGpu = 0.1;  ram = 16; needGpu = $false } }
+        'Creation'    { @{ wGame = 0.05; wMulti = 0.55; wGpu = 0.40; ram = $(if ($Budget -ge 2200) { 64 } else { 32 }); needGpu = $false } }
+        default       { @{ wGame = 0.2;  wMulti = 0.25; wGpu = 0.55; ram = $(if ($Budget -ge 900) { 32 } else { 16 }); needGpu = $true } }
+    }
+}
+
+function Get-BuildPower {
+    param($Cpu, $Gpu)
+    $need = [int]$Cpu.power + [int]$Gpu.power + 75
+    [pscustomobject]@{ Need = $need; Recommended = [int]([math]::Ceiling($need * 1.3 / 50) * 50) }
+}
+
+function Get-BuildPerf {
+    param($Cpu, $Gpu, $Prof)
+    $g = if ($Gpu.id -eq 'none') { [double]$Cpu.igpuScore } else { [double]$Gpu.score }
+    $cap = [double]$Cpu.game * 1.3
+    if ($g -gt $cap) { $g = $cap + ($g - $cap) * 0.25 }   # goulot d'étranglement processeur
+    $Prof.wGame * $Cpu.game + $Prof.wMulti * $Cpu.multi + $Prof.wGpu * $g
+}
+
+function Get-BuildTotal {
+    param($B)
+    $t = 0
+    foreach ($k in 'cpu', 'mb', 'ram', 'gpu', 'ssd', 'psu', 'case', 'cooler') { if ($B[$k]) { $t += [double]$B[$k].price } }
+    $t
+}
+
+function Test-Build {
+    param($B)
+    $L = New-Object System.Collections.ArrayList
+    function Add-Check($sev, $txt) { [void]$L.Add([pscustomobject]@{ Icone = $SevIcon[$sev]; Gravite = $sev; Texte = $txt }) }
+    $cpu = $B.cpu; $mb = $B.mb; $ram = $B.ram; $gpu = $B.gpu; $ssd = $B.ssd; $psu = $B.psu; $case = $B.case; $cool = $B.cooler
+    if (-not $gpu) { $gpu = $NoGpu }
+    if (-not ($cpu -and $mb -and $ram -and $ssd -and $psu -and $case -and $cool)) { Add-Check 'Critique' 'Configuration incomplète : choisir tous les composants.'; return @($L) }
+
+    # Processeur / carte mère
+    if ($cpu.socket -eq $mb.socket) { Add-Check 'OK' "Socket $($cpu.socket) : processeur et carte mère compatibles." }
+    else { Add-Check 'Critique' "Socket incompatible : le processeur est en $($cpu.socket), la carte mère en $($mb.socket). Choisir une carte mère $($cpu.socket)." }
+    if (@($cpu.needsBios) -contains $mb.chipset) {
+        Add-Check 'Avertissement' "Chipset $($mb.chipset) : une mise à jour du BIOS peut être nécessaire pour reconnaître le $($cpu.name). Préférer une carte avec « BIOS Flashback » ou demander au vendeur si le BIOS est à jour."
+    }
+
+    # Mémoire
+    if (@($cpu.ramTypes) -notcontains $mb.ramType) { Add-Check 'Critique' "Le processeur ne supporte pas la $($mb.ramType) de la carte mère." }
+    if ($ram.type -eq $mb.ramType) { Add-Check 'OK' "Mémoire $($ram.type) compatible avec la carte mère." }
+    else { Add-Check 'Critique' "Mémoire incompatible : la carte mère accepte la $($mb.ramType), le kit choisi est en $($ram.type)." }
+    if ([int]$ram.modules -gt [int]$mb.ramSlots) { Add-Check 'Critique' "Le kit a $($ram.modules) barrettes mais la carte mère n'a que $($mb.ramSlots) emplacements." }
+    if ([int]$ram.capacity -gt [int]$mb.maxRam) { Add-Check 'Critique' "Capacité $($ram.capacity) Go supérieure au maximum de la carte mère ($($mb.maxRam) Go)." }
+    if ($ram.type -eq 'DDR5' -and [int]$ram.speed -gt 6000 -and $cpu.brand -eq 'AMD') { Add-Check 'Info' 'Sur AMD Ryzen, 6000 MT/s est le meilleur compromis ; au-delà, le gain est faible.' }
+    if ($ram.type -ne 'DDR5' -or [int]$ram.speed -gt 4800) { Add-Check 'Info' "Penser à activer le profil XMP/EXPO dans le BIOS pour obtenir $($ram.speed) MT/s." }
+
+    # Graphique
+    if ($gpu.id -eq 'none') {
+        if ($cpu.igpu) { Add-Check 'Info' 'Pas de carte graphique : l''affichage utilise la puce intégrée au processeur (brancher l''écran sur la carte mère). Suffisant pour bureautique et vidéo, pas pour les jeux récents.' }
+        else { Add-Check 'Critique' "Le $($cpu.name) n'a pas de puce graphique intégrée (modèle « F » ou sans iGPU) : une carte graphique est obligatoire." }
+    } else {
+        if ([int]$gpu.length -le [int]$case.maxGpu) { Add-Check 'OK' "Carte graphique ($($gpu.length) mm) compatible avec le boîtier (max $($case.maxGpu) mm)." }
+        else { Add-Check 'Critique' "Carte graphique trop longue : $($gpu.length) mm pour $($case.maxGpu) mm maximum dans le boîtier." }
+        if ([double]$gpu.score -gt [double]$cpu.game * 1.4) { Add-Check 'Avertissement' 'Le processeur risque de limiter cette carte graphique (goulot d''étranglement) : choisir un processeur plus performant en jeu.' }
+        if ([int]$gpu.power -ge 250) { Add-Check 'Info' 'Carte graphique gourmande : utiliser des câbles PCIe séparés (ou le câble 12V-2x6 natif) et bien les enfoncer.' }
+    }
+
+    # Boîtier
+    if (@($case.formFactors) -contains $mb.formFactor) { Add-Check 'OK' "Format $($mb.formFactor) accepté par le boîtier." }
+    else { Add-Check 'Critique' "Le boîtier n'accepte pas une carte mère $($mb.formFactor) (formats acceptés : $(@($case.formFactors) -join ', '))." }
+
+    # Refroidissement
+    if ($cool.id -eq 'stock') {
+        if ($cpu.cooler) {
+            if ([int]$cpu.tdp -le 65) { Add-Check 'OK' 'Ventirad fourni suffisant pour ce processeur (il peut être bruyant en charge).' }
+            else { Add-Check 'Avertissement' 'Le ventirad fourni sera juste : un ventirad tour est conseillé.' }
+            if ([int]$case.maxCooler -lt 60) { Add-Check 'Avertissement' 'Vérifier que le ventirad fourni rentre dans le boîtier.' }
+        } else { Add-Check 'Critique' "Le $($cpu.name) est vendu SANS ventirad : en ajouter un." }
+    } else {
+        if (@($cool.sockets) -contains $cpu.socket) { Add-Check 'OK' "Refroidissement compatible socket $($cpu.socket)." }
+        else { Add-Check 'Critique' "Le refroidissement choisi ne supporte pas le socket $($cpu.socket)." }
+        if ([int]$cool.tdpMax -ge [int]$cpu.tdp) { Add-Check 'OK' "Capacité de refroidissement suffisante ($($cool.tdpMax) W pour $($cpu.tdp) W)." }
+        else { Add-Check 'Avertissement' "Refroidissement sous-dimensionné : $($cool.tdpMax) W pour un processeur de $($cpu.tdp) W (bruit, baisse de fréquence)." }
+        if ([int]$cool.height -gt 0 -and [int]$cool.height -gt [int]$case.maxCooler) { Add-Check 'Critique' "Ventirad trop haut : $($cool.height) mm pour $($case.maxCooler) mm maximum dans le boîtier." }
+        if ([int]$cool.height -eq 0) { Add-Check 'Info' 'Watercooling AIO : vérifier que le boîtier accepte un radiateur de cette taille (façade ou dessus).' }
+    }
+
+    # Stockage
+    if ($ssd.interface -eq 'NVMe') {
+        if ([int]$mb.m2 -ge 1) { Add-Check 'OK' "SSD NVMe : la carte mère a $($mb.m2) emplacement(s) M.2." }
+        else { Add-Check 'Critique' 'La carte mère n''a pas d''emplacement M.2 pour le SSD NVMe.' }
+    } else { Add-Check 'OK' 'SSD SATA : prévoir un câble SATA (fourni avec la carte mère).' }
+
+    # Alimentation
+    $pw = Get-BuildPower $cpu $gpu
+    if ([int]$psu.watts -ge $pw.Recommended) { Add-Check 'OK' "Alimentation $($psu.watts) W suffisante (consommation max estimée $($pw.Need) W, conseillé $($pw.Recommended) W)." }
+    elseif ([int]$psu.watts -ge [int]($pw.Need * 1.1)) { Add-Check 'Avertissement' "Alimentation $($psu.watts) W un peu juste (conseillé : $($pw.Recommended) W pour $($pw.Need) W estimés)." }
+    else { Add-Check 'Critique' "Alimentation insuffisante : $($psu.watts) W pour $($pw.Need) W estimés (conseillé : $($pw.Recommended) W)." }
+
+    # Réseau
+    if ($mb.wifi) { Add-Check 'OK' 'Wi-Fi et Bluetooth intégrés à la carte mère.' }
+    else { Add-Check 'Info' 'Pas de Wi-Fi intégré : connexion par câble Ethernet, ou ajouter une carte/clé Wi-Fi (~25 €).' }
+
+    Add-Check 'Info' 'Windows 11 : prévoir une licence (non incluse dans le total).'
+    @($L | Sort-Object { $SevOrder[$_.Gravite] })
+}
+
+function New-Builds {
+    param([int]$Budget, [string]$Usage, [string]$Platform, [string]$Format, [bool]$Wifi)
+    $db = $script:Db
+    $prof = Get-UsageProfile $Usage $Budget
+    $ssdCap = if ($Budget -lt 600) { 500 } elseif ($Budget -lt 1800) { 1000 } elseif ($Budget -lt 3000) { 2000 } else { 4000 }
+    $all = New-Object System.Collections.ArrayList
+    $minTotal = [double]::MaxValue
+
+    foreach ($cpu in $db.cpus) {
+        if ($Platform -ne 'Auto' -and $cpu.brand -ne $Platform) { continue }
+        $mb = $db.motherboards | Where-Object {
+            $_.socket -eq $cpu.socket -and (@($cpu.ramTypes) -contains $_.ramType) -and
+            ($Format -eq 'Auto' -or $_.formFactor -eq $Format) -and (-not $Wifi -or $_.wifi) -and (@($cpu.needsBios) -notcontains $_.chipset)
+        } | Sort-Object price | Select-Object -First 1
+        if (-not $mb) {
+            $mb = $db.motherboards | Where-Object { $_.socket -eq $cpu.socket -and (@($cpu.ramTypes) -contains $_.ramType) -and
+                ($Format -eq 'Auto' -or $_.formFactor -eq $Format) -and (-not $Wifi -or $_.wifi) } | Sort-Object price | Select-Object -First 1
+        }
+        if (-not $mb) { continue }
+        $ram = $db.ram | Where-Object { $_.type -eq $mb.ramType -and [int]$_.capacity -ge $prof.ram -and [int]$_.capacity -le [int]$mb.maxRam } | Sort-Object price | Select-Object -First 1
+        if (-not $ram) { continue }
+        $ssd = $db.storage | Where-Object { [int]$_.capacity -eq $ssdCap -and ($_.interface -eq 'NVMe' -or [int]$mb.m2 -eq 0) } | Sort-Object price | Select-Object -First 1
+        if (-not $ssd) { $ssd = $db.storage | Sort-Object price | Select-Object -First 1 }
+
+        if ($cpu.cooler -and [int]$cpu.tdp -le 65) { $cool = $StockCooler }
+        else { $cool = $db.coolers | Where-Object { (@($_.sockets) -contains $cpu.socket) -and [int]$_.tdpMax -ge [int]$cpu.tdp -and [int]$_.height -gt 0 } | Sort-Object price | Select-Object -First 1 }
+        if (-not $cool) { continue }
+
+        $gpuOptions = @($db.gpus)
+        if ($cpu.igpu -and -not $prof.needGpu) { $gpuOptions = @($NoGpu) + $gpuOptions }
+        foreach ($gpu in $gpuOptions) {
+            $coolH = if ($cool.id -eq 'stock') { 60 } else { [int]$cool.height }
+            $case = $db.cases | Where-Object { (@($_.formFactors) -contains $mb.formFactor) -and [int]$_.maxGpu -ge [int]$gpu.length -and [int]$_.maxCooler -ge $coolH } | Sort-Object price | Select-Object -First 1
+            if (-not $case -and $mb.formFactor -eq 'ITX') {
+                # Boîtier ITX : ventirad low-profile
+                $lp = $db.coolers | Where-Object { (@($_.sockets) -contains $cpu.socket) -and [int]$_.height -gt 0 -and [int]$_.height -le 70 -and [int]$_.tdpMax -ge [int]$cpu.tdp } | Sort-Object price | Select-Object -First 1
+                if ($lp) { $cool = $lp; $case = $db.cases | Where-Object { (@($_.formFactors) -contains 'ITX') -and [int]$_.maxGpu -ge [int]$gpu.length -and [int]$_.maxCooler -ge [int]$lp.height } | Sort-Object price | Select-Object -First 1 }
+            }
+            if (-not $case) { continue }
+            $pw = Get-BuildPower $cpu $gpu
+            $psu = $db.psus | Where-Object { [int]$_.watts -ge $pw.Recommended } | Sort-Object price | Select-Object -First 1
+            if (-not $psu) { continue }
+            $b = @{ cpu = $cpu; mb = $mb; ram = $ram; gpu = $gpu; ssd = $ssd; psu = $psu; case = $case; cooler = $cool }
+            $b.total = Get-BuildTotal $b
+            $b.perf = Get-BuildPerf $cpu $gpu $prof
+            if ($b.total -lt $minTotal) { $minTotal = $b.total }
+            if ($b.total -le $Budget) { [void]$all.Add($b) }
+        }
+    }
+
+    if ($all.Count -eq 0) { return [pscustomobject]@{ Builds = @(); MinTotal = $minTotal } }
+
+    $byPerf = @($all | Sort-Object @{ Expression = { $_.perf }; Descending = $true }, @{ Expression = { $_.total }; Descending = $false })
+    $best = $byPerf[0]
+    $picked = New-Object System.Collections.ArrayList
+    $best.label = 'Performances maximales pour le budget'
+    [void]$picked.Add($best)
+
+    $value = @($all | Where-Object { $_.perf -ge $best.perf * 0.88 -and $_.total -lt $best.total - 40 } | Sort-Object { $_.total }) | Select-Object -First 1
+    if ($value) { $value.label = "Meilleur rapport qualité/prix (-$([int]($best.total - $value.total)) €)"; [void]$picked.Add($value) }
+
+    $alt = $byPerf | Where-Object { $_.cpu.brand -ne $best.cpu.brand -and -not $picked.Contains($_) } | Select-Object -First 1
+    if ($alt) { $alt.label = "Alternative $($alt.cpu.brand)"; [void]$picked.Add($alt) }
+
+    # Améliorations avec le reste du budget (stockage puis mémoire)
+    $result = foreach ($p in $picked) {
+        $b = $p.Clone()
+        foreach ($i in 1..3) {
+            $left = $Budget - $b.total
+            $up = $db.storage | Where-Object { $_.interface -eq $b.ssd.interface -and [int]$_.capacity -gt [int]$b.ssd.capacity -and ([double]$_.price - [double]$b.ssd.price) -le $left } | Sort-Object { [int]$_.capacity } | Select-Object -First 1
+            if (-not $up) { break }
+            $b.ssd = $up; $b.total = Get-BuildTotal $b
+        }
+        if ($Usage -in 'Creation', 'Polyvalent', 'Gaming') {
+            $left = $Budget - $b.total
+            $upR = $db.ram | Where-Object { $_.type -eq $b.ram.type -and [int]$_.capacity -gt [int]$b.ram.capacity -and [int]$_.capacity -le [int]$b.mb.maxRam -and ([double]$_.price - [double]$b.ram.price) -le $left } | Sort-Object { [int]$_.capacity } | Select-Object -First 1
+            if ($upR -and ($Usage -ne 'Gaming' -or [int]$b.ram.capacity -lt 32)) { $b.ram = $upR; $b.total = Get-BuildTotal $b }
+        }
+        $b
+    }
+    [pscustomobject]@{ Builds = @($result); MinTotal = $minTotal }
+}
+
+# ===========================================================================
+#  INTERFACE GRAPHIQUE (WPF)
+# ===========================================================================
+[xml]$Xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="PC Inspecteur" Width="1240" Height="800" MinWidth="980" MinHeight="600"
+        WindowStartupLocation="CenterScreen" FontFamily="Segoe UI" FontSize="13" Background="#F1F5F9">
+  <Window.Resources>
+    <Style TargetType="Button">
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="Background" Value="#2563EB"/>
+      <Setter Property="Padding" Value="12,6"/>
+      <Setter Property="Margin" Value="4"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="b" Background="{TemplateBinding Background}" CornerRadius="5" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Opacity" Value="0.85"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="b" Property="Opacity" Value="0.45"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="Wrap" TargetType="TextBlock">
+      <Setter Property="TextWrapping" Value="Wrap"/>
+      <Setter Property="Margin" Value="4,3"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="Center" TargetType="TextBlock">
+      <Setter Property="HorizontalAlignment" Value="Center"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="FontSize" Value="15"/>
+    </Style>
+    <Style TargetType="DataGrid">
+      <Setter Property="AutoGenerateColumns" Value="False"/>
+      <Setter Property="IsReadOnly" Value="True"/>
+      <Setter Property="HeadersVisibility" Value="Column"/>
+      <Setter Property="GridLinesVisibility" Value="Horizontal"/>
+      <Setter Property="HorizontalGridLinesBrush" Value="#E2E8F0"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#CBD5E1"/>
+      <Setter Property="CanUserAddRows" Value="False"/>
+      <Setter Property="SelectionMode" Value="Extended"/>
+      <Setter Property="Margin" Value="4"/>
+    </Style>
+    <Style TargetType="DataGridRow">
+      <Style.Triggers>
+        <DataTrigger Binding="{Binding Gravite}" Value="Critique"><Setter Property="Background" Value="#FEE2E2"/></DataTrigger>
+        <DataTrigger Binding="{Binding Gravite}" Value="Avertissement"><Setter Property="Background" Value="#FEF3C7"/></DataTrigger>
+        <DataTrigger Binding="{Binding Gravite}" Value="OK"><Setter Property="Background" Value="#DCFCE7"/></DataTrigger>
+      </Style.Triggers>
+    </Style>
+    <Style TargetType="DataGridColumnHeader">
+      <Setter Property="Background" Value="#E2E8F0"/>
+      <Setter Property="Padding" Value="6,5"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+    <Style TargetType="ComboBox"><Setter Property="Margin" Value="4"/><Setter Property="Padding" Value="6,4"/></Style>
+    <Style TargetType="TextBox"><Setter Property="Margin" Value="4"/><Setter Property="Padding" Value="4,3"/></Style>
+    <Style x:Key="Label" TargetType="TextBlock"><Setter Property="VerticalAlignment" Value="Center"/><Setter Property="Margin" Value="8,4,2,4"/></Style>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="White"/><Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="BorderBrush" Value="#CBD5E1"/><Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="10"/><Setter Property="Margin" Value="4"/>
+    </Style>
+  </Window.Resources>
+
+  <DockPanel>
+    <Border DockPanel.Dock="Top" Background="#0F172A" Padding="16,10">
+      <Grid>
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+          <TextBlock Text="PC Inspecteur" Foreground="White" FontSize="21" FontWeight="SemiBold"/>
+          <TextBlock x:Name="TxtAdmin" Foreground="#94A3B8" Margin="18,0,0,0" VerticalAlignment="Center"/>
+        </StackPanel>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+          <Button x:Name="BtnAll" Content="Tout analyser"/>
+          <Button x:Name="BtnExport" Content="Exporter le rapport" Background="#0F766E"/>
+        </StackPanel>
+      </Grid>
+    </Border>
+    <Border DockPanel.Dock="Bottom" Background="White" BorderBrush="#CBD5E1" BorderThickness="0,1,0,0" Padding="12,5">
+      <DockPanel>
+        <ProgressBar x:Name="Prog" DockPanel.Dock="Right" Width="180" Height="10" IsIndeterminate="True" Visibility="Collapsed"/>
+        <TextBlock x:Name="TxtStatus" Text="Prêt." VerticalAlignment="Center"/>
+      </DockPanel>
+    </Border>
+
+    <TabControl x:Name="Tabs" Margin="8" Padding="6">
+      <!-- ================= MON PC ================= -->
+      <TabItem Header="  Mon PC  ">
+        <DataGrid x:Name="GridInv">
+          <DataGrid.Columns>
+            <DataGridTextColumn Header="Composant" Binding="{Binding Categorie}" Width="190" FontWeight="SemiBold"/>
+            <DataGridTextColumn Header="Détails" Binding="{Binding Valeur}" Width="*" ElementStyle="{StaticResource Wrap}"/>
+          </DataGrid.Columns>
+        </DataGrid>
+      </TabItem>
+
+      <!-- ================= COMPATIBILITÉ ================= -->
+      <TabItem Header="  Compatibilité  ">
+        <DockPanel>
+          <TextBlock x:Name="TxtCompatSummary" DockPanel.Dock="Top" Margin="6" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap"/>
+          <DataGrid x:Name="GridCompat">
+            <DataGrid.Columns>
+              <DataGridTextColumn Header="" Binding="{Binding Icone}" Width="34" ElementStyle="{StaticResource Center}"/>
+              <DataGridTextColumn Header="Catégorie" Binding="{Binding Categorie}" Width="120" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Problème détecté" Binding="{Binding Probleme}" Width="*" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Solution" Binding="{Binding Solution}" Width="*" ElementStyle="{StaticResource Wrap}"/>
+            </DataGrid.Columns>
+          </DataGrid>
+        </DockPanel>
+      </TabItem>
+
+      <!-- ================= CONFIGURATEUR ================= -->
+      <TabItem Header="  Configurateur PC  ">
+        <Grid>
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+          <WrapPanel Grid.Row="0" Margin="2">
+            <TextBlock Text="Budget (€) :" Style="{StaticResource Label}"/>
+            <TextBox x:Name="TxtBudget" Width="80" Text="1000"/>
+            <TextBlock Text="Usage :" Style="{StaticResource Label}"/>
+            <ComboBox x:Name="CmbUsage" Width="200"/>
+            <TextBlock Text="Plateforme :" Style="{StaticResource Label}"/>
+            <ComboBox x:Name="CmbPlatform" Width="90"/>
+            <TextBlock Text="Format :" Style="{StaticResource Label}"/>
+            <ComboBox x:Name="CmbFormat" Width="90"/>
+            <CheckBox x:Name="ChkWifi" Content="Wi-Fi intégré" VerticalAlignment="Center" Margin="10,4"/>
+            <Button x:Name="BtnGenerate" Content="Générer les configurations"/>
+          </WrapPanel>
+          <Grid Grid.Row="1">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="1.15*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <Border Grid.Column="0" Style="{StaticResource Card}">
+              <ScrollViewer VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                  <DockPanel>
+                    <TextBlock Text="Proposition :" Style="{StaticResource Label}" Margin="0,4,4,4"/>
+                    <ComboBox x:Name="CmbProposal"/>
+                  </DockPanel>
+                  <TextBlock Text="Composants (modifiables, la compatibilité est revérifiée à chaque changement) :" Margin="0,10,0,4" Foreground="#475569" TextWrapping="Wrap"/>
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="120"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                      <RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Row="0" Text="Processeur" Style="{StaticResource Label}"/>     <ComboBox Grid.Row="0" Grid.Column="1" x:Name="CmbCpu" DisplayMemberPath="Label"/>
+                    <TextBlock Grid.Row="1" Text="Carte mère" Style="{StaticResource Label}"/>     <ComboBox Grid.Row="1" Grid.Column="1" x:Name="CmbMb" DisplayMemberPath="Label"/>
+                    <TextBlock Grid.Row="2" Text="Mémoire" Style="{StaticResource Label}"/>        <ComboBox Grid.Row="2" Grid.Column="1" x:Name="CmbRam" DisplayMemberPath="Label"/>
+                    <TextBlock Grid.Row="3" Text="Carte graphique" Style="{StaticResource Label}"/><ComboBox Grid.Row="3" Grid.Column="1" x:Name="CmbGpu" DisplayMemberPath="Label"/>
+                    <TextBlock Grid.Row="4" Text="Stockage" Style="{StaticResource Label}"/>       <ComboBox Grid.Row="4" Grid.Column="1" x:Name="CmbSsd" DisplayMemberPath="Label"/>
+                    <TextBlock Grid.Row="5" Text="Alimentation" Style="{StaticResource Label}"/>   <ComboBox Grid.Row="5" Grid.Column="1" x:Name="CmbPsu" DisplayMemberPath="Label"/>
+                    <TextBlock Grid.Row="6" Text="Boîtier" Style="{StaticResource Label}"/>        <ComboBox Grid.Row="6" Grid.Column="1" x:Name="CmbCase" DisplayMemberPath="Label"/>
+                    <TextBlock Grid.Row="7" Text="Refroidissement" Style="{StaticResource Label}"/><ComboBox Grid.Row="7" Grid.Column="1" x:Name="CmbCooler" DisplayMemberPath="Label"/>
+                  </Grid>
+                  <TextBlock x:Name="TxtTotal" FontSize="20" FontWeight="SemiBold" Margin="0,12,0,2"/>
+                  <TextBlock x:Name="TxtBuildInfo" Foreground="#475569" TextWrapping="Wrap"/>
+                  <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                    <Button x:Name="BtnCopyBuild" Content="Copier la liste" Background="#0F766E"/>
+                    <Button x:Name="BtnOpenDb" Content="Modifier les prix (composants.json)" Background="#64748B"/>
+                  </StackPanel>
+                  <TextBlock Margin="0,8,0,0" Foreground="#64748B" TextWrapping="Wrap"
+                     Text="Prix indicatifs (à vérifier chez les revendeurs). Les performances sont des indices relatifs (100 = haut de gamme jeu), pas des mesures."/>
+                </StackPanel>
+              </ScrollViewer>
+            </Border>
+            <Border Grid.Column="1" Style="{StaticResource Card}">
+              <DockPanel>
+                <TextBlock DockPanel.Dock="Top" Text="Vérification de compatibilité" FontSize="15" FontWeight="SemiBold" Margin="2,0,0,6"/>
+                <DataGrid x:Name="GridBuildChecks" Margin="0">
+                  <DataGrid.Columns>
+                    <DataGridTextColumn Header="" Binding="{Binding Icone}" Width="34" ElementStyle="{StaticResource Center}"/>
+                    <DataGridTextColumn Header="Contrôle" Binding="{Binding Texte}" Width="*" ElementStyle="{StaticResource Wrap}"/>
+                  </DataGrid.Columns>
+                </DataGrid>
+              </DockPanel>
+            </Border>
+          </Grid>
+        </Grid>
+      </TabItem>
+
+      <!-- ================= JOURNAUX ================= -->
+      <TabItem Header="  Journaux et santé  ">
+        <DockPanel>
+          <WrapPanel DockPanel.Dock="Top">
+            <TextBlock Text="Période :" Style="{StaticResource Label}"/>
+            <ComboBox x:Name="CmbDays" Width="150"/>
+            <Button x:Name="BtnLogs" Content="Analyser les journaux"/>
+            <Button x:Name="BtnEventViewer" Content="Observateur d'événements" Background="#64748B"/>
+            <Button x:Name="BtnReliability" Content="Moniteur de fiabilité" Background="#64748B"/>
+          </WrapPanel>
+          <TextBlock x:Name="TxtLogSummary" DockPanel.Dock="Top" Margin="6" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap"/>
+          <TextBlock DockPanel.Dock="Bottom" Margin="6,2" Foreground="#64748B" Text="Double-cliquer sur une ligne pour lire le message complet de l'événement."/>
+          <DataGrid x:Name="GridLogs">
+            <DataGrid.Columns>
+              <DataGridTextColumn Header="" Binding="{Binding Icone}" Width="34" ElementStyle="{StaticResource Center}"/>
+              <DataGridTextColumn Header="Source" Binding="{Binding Source}" Width="150" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="ID" Binding="{Binding Id}" Width="80"/>
+              <DataGridTextColumn Header="Nb" Binding="{Binding Nombre}" Width="45"/>
+              <DataGridTextColumn Header="Dernière" Binding="{Binding Derniere}" Width="85"/>
+              <DataGridTextColumn Header="Diagnostic" Binding="{Binding Diagnostic}" Width="*" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Réparation conseillée" Binding="{Binding Solution}" Width="*" ElementStyle="{StaticResource Wrap}"/>
+            </DataGrid.Columns>
+          </DataGrid>
+        </DockPanel>
+      </TabItem>
+
+      <!-- ================= RÉPARATIONS ================= -->
+      <TabItem Header="  Réparations  ">
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+          <StackPanel>
+            <TextBlock Margin="6" TextWrapping="Wrap" Foreground="#475569"
+              Text="Chaque réparation s'ouvre dans une fenêtre séparée pour suivre sa progression. Conseil : créer d'abord un point de restauration. Ordre recommandé en cas de problème Windows : DISM puis SFC, puis redémarrer."/>
+            <StackPanel x:Name="PanelRepairs"/>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+
+      <!-- ================= PILOTES ET MISES À JOUR ================= -->
+      <TabItem Header="  Pilotes et mises à jour  ">
+        <Grid>
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="1.2*"/>
+            <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/>
+          </Grid.RowDefinitions>
+          <WrapPanel Grid.Row="0">
+            <Button x:Name="BtnDrivers" Content="Analyser les pilotes"/>
+            <Button x:Name="BtnGpuSite" Content="Pilote carte graphique (site officiel)" Background="#64748B"/>
+            <Button x:Name="BtnBoardSite" Content="Pilotes / BIOS carte mère" Background="#64748B"/>
+            <Button x:Name="BtnDevMgr" Content="Gestionnaire de périphériques" Background="#64748B"/>
+          </WrapPanel>
+          <TextBlock Grid.Row="1" x:Name="TxtDrivers" Margin="6,2" FontWeight="SemiBold" Text="Pilotes : cliquer sur « Analyser les pilotes »."/>
+          <DataGrid Grid.Row="2" x:Name="GridDrivers">
+            <DataGrid.Columns>
+              <DataGridTextColumn Header="" Binding="{Binding Icone}" Width="34" ElementStyle="{StaticResource Center}"/>
+              <DataGridTextColumn Header="Périphérique" Binding="{Binding Peripherique}" Width="2*" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Classe" Binding="{Binding Classe}" Width="95"/>
+              <DataGridTextColumn Header="Fournisseur" Binding="{Binding Fournisseur}" Width="120" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Version" Binding="{Binding Version}" Width="120"/>
+              <DataGridTextColumn Header="Date" Binding="{Binding Date}" Width="85"/>
+              <DataGridTextColumn Header="Remarque" Binding="{Binding Remarque}" Width="2*" ElementStyle="{StaticResource Wrap}"/>
+            </DataGrid.Columns>
+          </DataGrid>
+          <WrapPanel Grid.Row="3" Margin="0,6,0,0">
+            <Button x:Name="BtnWuSearch" Content="Rechercher les mises à jour Windows et pilotes"/>
+            <Button x:Name="BtnWuInstall" Content="Installer la sélection" Background="#16A34A" IsEnabled="False"/>
+            <Button x:Name="BtnWuAll" Content="Tout installer" Background="#16A34A" IsEnabled="False"/>
+            <Button x:Name="BtnWuOpen" Content="Ouvrir Windows Update" Background="#64748B"/>
+            <Button x:Name="BtnWuOptional" Content="Mises à jour facultatives" Background="#64748B"/>
+            <Button x:Name="BtnWinget" Content="Mettre à jour les applications (winget)" Background="#7C3AED"/>
+          </WrapPanel>
+          <TextBlock Grid.Row="4" x:Name="TxtUpdates" Margin="6,2" FontWeight="SemiBold" Text="Mises à jour : cliquer sur « Rechercher » (peut prendre quelques minutes). Ctrl+clic pour une sélection multiple."/>
+          <DataGrid Grid.Row="5" x:Name="GridUpdates">
+            <DataGrid.Columns>
+              <DataGridTextColumn Header="Type" Binding="{Binding Type}" Width="130"/>
+              <DataGridTextColumn Header="Mise à jour" Binding="{Binding Titre}" Width="3*" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Catégorie" Binding="{Binding Categorie}" Width="*" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Taille" Binding="{Binding Taille}" Width="80"/>
+            </DataGrid.Columns>
+          </DataGrid>
+        </Grid>
+      </TabItem>
+    </TabControl>
+  </DockPanel>
+</Window>
+'@
+
+$Window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $Xaml))
+$IconPath = Join-Path $ScriptDir 'icone.ico'
+if (Test-Path $IconPath) { try { $Window.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create((New-Object Uri $IconPath)) } catch { } }
+$Ui = @{}
+foreach ($n in $Xaml.SelectNodes('//*[@*[local-name()="Name"]]')) {
+    $name = $n.Attributes | Where-Object { $_.LocalName -eq 'Name' } | Select-Object -First 1 -ExpandProperty Value
+    $Ui[$name] = $Window.FindName($name)
+}
+
+$script:Inventory = $null
+$script:Issues = @()
+$script:Logs = $null
+$script:Drivers = @()
+$script:Updates = @()
+
+$Ui.TxtAdmin.Text = if ($IsAdmin) { "v$AppVersion  ·  Administrateur  ·  $env:COMPUTERNAME" } else { "v$AppVersion  ·  ⚠ Mode limité (non administrateur) : certaines analyses et réparations sont indisponibles" }
+
+function Set-Status { param([string]$Text) $Ui.TxtStatus.Text = $Text }
+
+# ---------------------------------------------------------------- Tâches en arrière-plan
+$script:Jobs = New-Object System.Collections.ArrayList
+$script:CoreText = $CoreScript.ToString()
+
+function Start-Background {
+    param([scriptblock]$Work, [scriptblock]$OnDone, $Arg, [string]$Status)
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.ApartmentState = 'STA'
+    $rs.ThreadOptions = 'ReuseThread'
+    $rs.Open()
+    $rs.SessionStateProxy.SetVariable('JobArg', $Arg)
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript($script:CoreText + "`n" + $Work.ToString())
+    $job = [pscustomobject]@{ PS = $ps; RS = $rs; Handle = $ps.BeginInvoke(); OnDone = $OnDone; Status = $Status }
+    [void]$script:Jobs.Add($job)
+    if ($Status) { Set-Status $Status }
+    $Ui.Prog.Visibility = 'Visible'
+}
+
+$JobTimer = New-Object System.Windows.Threading.DispatcherTimer
+$JobTimer.Interval = [TimeSpan]::FromMilliseconds(250)
+$JobTimer.Add_Tick({
+    foreach ($j in @($script:Jobs)) {
+        if (-not $j.Handle.IsCompleted) { continue }
+        [void]$script:Jobs.Remove($j)
+        $res = $null; $err = $null
+        try { $res = $j.PS.EndInvoke($j.Handle) } catch { $err = $_.Exception.InnerException; if (-not $err) { $err = $_.Exception } }
+        try { $j.PS.Dispose(); $j.RS.Close(); $j.RS.Dispose() } catch { }
+        try {
+            if ($err) { Set-Status "Erreur : $($err.Message)" }
+            else {
+                $out = if ($res -and $res.Count -gt 0) { $res[$res.Count - 1] } else { $null }
+                & $j.OnDone $out
+            }
+        } catch { Set-Status "Erreur d'affichage : $($_.Exception.Message)" }
+    }
+    $Ui.Prog.Visibility = if ($script:Jobs.Count -gt 0) { 'Visible' } else { 'Collapsed' }
+})
+$JobTimer.Start()
+
+# ---------------------------------------------------------------- Inventaire / compatibilité
+function Show-Inventory {
+    param($Inv)
+    $rows = New-Object System.Collections.ArrayList
+    function R($c, $v) { [void]$rows.Add([pscustomobject]@{ Categorie = $c; Valeur = "$v" }) }
+    R 'Ordinateur' "$($Inv.ComputerName) - $($Inv.System.Maker) $($Inv.System.Model)$(if ($Inv.System.Laptop) { ' (portable)' })"
+    R 'Windows' "$($Inv.OS.Caption) $($Inv.OS.DisplayVersion) - build $($Inv.OS.Build) - $($Inv.OS.Arch)$(if ($Inv.OS.Install) { " - installé le $($Inv.OS.Install.ToString('dd/MM/yyyy'))" })"
+    R 'Démarrage' "Firmware : $($Inv.Firmware)  ·  Secure Boot : $($Inv.SecureBoot)  ·  TPM : $(if ($Inv.TpmVersion) { $Inv.TpmVersion } elseif ($Inv.TpmPresent -eq $false) { 'absent / désactivé' } else { 'inconnu' })  ·  Allumé depuis $($Inv.UptimeDays) j"
+    R 'Processeur' "$($Inv.CPU.Name) - $($Inv.CPU.Cores) cœurs / $($Inv.CPU.Threads) threads - $($Inv.CPU.MaxClock) MHz - socket $($Inv.CPU.Socket)"
+    R 'Carte mère' "$($Inv.Board.Maker) $($Inv.Board.Product)"
+    R 'BIOS' "$($Inv.BIOS.Vendor) version $($Inv.BIOS.Version)$(if ($Inv.BIOS.Date) { " du $($Inv.BIOS.Date.ToString('dd/MM/yyyy'))" })"
+    R 'Mémoire (total)' "$($Inv.RamTotalGB) Go utilisables - $(@($Inv.RamModules).Count) barrette(s) sur $($Inv.RamSlots) emplacement(s)$(if ($Inv.RamMaxGB) { " - maximum $($Inv.RamMaxGB) Go" })"
+    foreach ($m in $Inv.RamModules) {
+        R "   Barrette $($m.Slot)" "$($m.CapacityGB) Go $($m.Type) - $($m.Configured) MT/s (annoncée $($m.Speed)) - $($m.Maker) $($m.Part)"
+    }
+    foreach ($g in $Inv.Gpus) {
+        R 'Carte graphique' "$($g.Name)$(if ($g.Vram) { ' - ' + (Format-Size $g.Vram) }) - pilote $($g.DriverVersion)$(if ($g.DriverDate) { ' du ' + $g.DriverDate.ToString('dd/MM/yyyy') })$(if ($g.Resolution) { ' - ' + $g.Resolution })"
+    }
+    foreach ($d in $Inv.Disks) {
+        $extra = @()
+        if ($null -ne $d.Temp -and $d.Temp -gt 0) { $extra += "$($d.Temp) °C" }
+        if ($null -ne $d.Wear) { $extra += "usure $($d.Wear) %" }
+        if ($d.Hours) { $extra += "$($d.Hours) h de fonctionnement" }
+        R "Disque $($d.Num)$(if ($d.IsSystem) { ' (système)' })" "$($d.Name) - $($d.Media) $($d.Bus) - $($d.SizeGB) Go - santé : $($d.Health)$(if ($extra) { ' - ' + ($extra -join ', ') })"
+    }
+    foreach ($v in $Inv.Volumes) { R "   Lecteur $($v.Letter)" "$($v.Label) $($v.FS) - $($v.FreeGB) Go libres sur $($v.SizeGB) Go ($($v.FreePct) %)" }
+    if ($Inv.Battery) { R 'Batterie' "$($Inv.Battery.FullWh) Wh sur $($Inv.Battery.DesignWh) Wh d'origine (usure $($Inv.Battery.WearPct) %)" }
+    R 'Périphériques en erreur' $(if (@($Inv.Problems).Count) { (@($Inv.Problems) | ForEach-Object { $_.Name }) -join ' ; ' } else { 'Aucun' })
+    $Ui.GridInv.ItemsSource = $rows
+}
+
+function Show-Compat {
+    param($Issues)
+    $Ui.GridCompat.ItemsSource = @($Issues)
+    $c = @($Issues | Where-Object { $_.Gravite -eq 'Critique' }).Count
+    $w = @($Issues | Where-Object { $_.Gravite -eq 'Avertissement' }).Count
+    $i = @($Issues | Where-Object { $_.Gravite -eq 'Info' }).Count
+    $Ui.TxtCompatSummary.Text = if ($c -eq 0 -and $w -eq 0) { "✔ Aucun défaut de compatibilité important ($i information(s))." }
+                               else { "$c problème(s) critique(s), $w avertissement(s), $i information(s)." }
+    $Ui.TxtCompatSummary.Foreground = if ($c -gt 0) { '#B91C1C' } elseif ($w -gt 0) { '#B45309' } else { '#15803D' }
+}
+
+function Start-InventoryScan {
+    Start-Background -Status 'Analyse du matériel en cours…' -Work {
+        $inv = Get-Inventory
+        [pscustomobject]@{ Inv = $inv; Issues = Get-CompatIssues $inv }
+    } -OnDone {
+        param($r)
+        if (-not $r) { Set-Status 'Analyse du matériel impossible.'; return }
+        $script:Inventory = $r.Inv
+        $script:Issues = $r.Issues
+        Show-Inventory $r.Inv
+        Show-Compat $r.Issues
+        Set-Status "Analyse du matériel terminée ($((Get-Date).ToString('HH:mm')))."
+    }
+}
+
+function Start-LogScan {
+    $days = @(1, 7, 30)[[math]::Max(0, $Ui.CmbDays.SelectedIndex)]
+    Start-Background -Status 'Analyse des journaux Windows…' -Arg $days -Work { Get-LogAnalysis -Days $JobArg } -OnDone {
+        param($r)
+        if (-not $r) { return }
+        $script:Logs = $r
+        $Ui.GridLogs.ItemsSource = @($r.Rows)
+        $txt = "$($r.Total) événements d'erreur/avertissement sur $($r.Days) jour(s) : $($r.Critical) problème(s) critique(s), $($r.Warnings) avertissement(s)"
+        if ($r.Bsod) { $txt += " · $($r.Bsod) écran(s) bleu(s)" }
+        if ($r.Dumps) { $txt += " · $($r.Dumps) fichier(s) minidump" }
+        $Ui.TxtLogSummary.Text = $txt + '.'
+        $Ui.TxtLogSummary.Foreground = if ($r.Critical) { '#B91C1C' } elseif ($r.Warnings) { '#B45309' } else { '#15803D' }
+        Set-Status 'Analyse des journaux terminée.'
+    }
+}
+
+# ---------------------------------------------------------------- Réparations
+$Repairs = @(
+    @{ T = 'Créer un point de restauration'; D = 'Sauvegarde de l''état du système avant toute modification (1 par 24 h maximum).'
+       C = "Enable-ComputerRestore -Drive `"`$env:SystemDrive\`" -ErrorAction SilentlyContinue; Checkpoint-Computer -Description 'PC Inspecteur' -RestorePointType MODIFY_SETTINGS; Write-Host 'Point de restauration créé.' -ForegroundColor Green" }
+    @{ T = 'DISM : réparer l''image Windows'; D = 'Répare le magasin de composants de Windows via Windows Update (10 à 30 min). À lancer avant SFC.'
+       C = 'DISM /Online /Cleanup-Image /RestoreHealth' }
+    @{ T = 'SFC : réparer les fichiers système'; D = 'Vérifie et remplace les fichiers système Windows corrompus (5 à 15 min).'
+       C = 'sfc /scannow' }
+    @{ T = 'Réparation complète (DISM + SFC)'; D = 'Enchaîne les deux réparations ci-dessus. Redémarrer ensuite.'
+       C = 'DISM /Online /Cleanup-Image /RestoreHealth; sfc /scannow' }
+    @{ T = 'Vérifier le disque système (en ligne)'; D = 'Analyse le système de fichiers sans redémarrer (CHKDSK /scan).'
+       C = 'chkdsk $env:SystemDrive /scan' }
+    @{ T = 'Planifier CHKDSK complet au redémarrage'; D = 'Réparation approfondie du disque système au prochain démarrage (peut être long).'
+       C = 'fsutil dirty set $env:SystemDrive; Write-Host ''Vérification planifiée : redémarrez le PC.'' -ForegroundColor Green'; Q = 'Planifier une vérification complète du disque au prochain redémarrage ?' }
+    @{ T = 'Réinitialiser Windows Update'; D = 'Corrige les mises à jour bloquées ou en échec (vide le cache de Windows Update).'
+       C = @'
+$s = 'wuauserv','cryptSvc','bits','msiserver'
+Write-Host 'Arrêt des services...'; $s | ForEach-Object { Stop-Service $_ -Force -ErrorAction SilentlyContinue }
+$d = Get-Date -Format yyyyMMddHHmm
+Rename-Item "$env:SystemRoot\SoftwareDistribution" "SoftwareDistribution.old$d" -ErrorAction SilentlyContinue
+Rename-Item "$env:SystemRoot\System32\catroot2" "catroot2.old$d" -ErrorAction SilentlyContinue
+Write-Host 'Redémarrage des services...'; $s | ForEach-Object { Start-Service $_ -ErrorAction SilentlyContinue }
+Write-Host 'Windows Update réinitialisé. Relancez la recherche de mises à jour.' -ForegroundColor Green
+'@ ; Q = 'Réinitialiser les composants de Windows Update ?' }
+    @{ T = 'Réparer le réseau'; D = 'Vide le cache DNS, réinitialise Winsock et la pile TCP/IP. Redémarrage nécessaire.'
+       C = 'ipconfig /flushdns; netsh winsock reset; netsh int ip reset; Write-Host ''Redémarrez le PC pour terminer.'' -ForegroundColor Green'; Q = 'Réinitialiser la configuration réseau (un redémarrage sera nécessaire) ?' }
+    @{ T = 'Nettoyer les fichiers temporaires'; D = 'Supprime les fichiers temporaires puis ouvre le Nettoyage de disque de Windows.'
+       C = @'
+$before = (Get-PSDrive ($env:SystemDrive.TrimEnd(':'))).Free
+Remove-Item "$env:TEMP\*" -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item "$env:SystemRoot\Temp\*" -Recurse -Force -ErrorAction SilentlyContinue
+$after = (Get-PSDrive ($env:SystemDrive.TrimEnd(':'))).Free
+Write-Host ("Espace libéré : {0:N0} Mo" -f (($after - $before) / 1MB)) -ForegroundColor Green
+Start-Process cleanmgr.exe -ArgumentList "/d $env:SystemDrive"
+'@ }
+    @{ T = 'Nettoyer les anciennes mises à jour'; D = 'Supprime les versions remplacées des composants Windows (libère souvent plusieurs Go).'
+       C = 'DISM /Online /Cleanup-Image /StartComponentCleanup' }
+    @{ T = 'Diagnostic de mémoire Windows'; D = 'Teste la RAM au redémarrage (en cas d''écrans bleus ou de plantages).'; Open = 'mdsched.exe' }
+    @{ T = 'Rapport de batterie'; D = 'Génère un rapport détaillé de la batterie (portables) sur le Bureau.'
+       C = '$f = Join-Path ([Environment]::GetFolderPath(''Desktop'')) ''rapport-batterie.html''; powercfg /batteryreport /output $f; Start-Process $f' }
+    @{ T = 'Rapport énergétique'; D = 'Analyse pendant 60 s les problèmes d''économie d''énergie et de veille.'
+       C = '$f = Join-Path ([Environment]::GetFolderPath(''Desktop'')) ''rapport-energie.html''; powercfg /energy /output $f; Start-Process $f' }
+    @{ T = 'Moniteur de fiabilité'; D = 'Historique des plantages et installations, jour par jour.'; Open = 'perfmon.exe'; A = '/rel' }
+    @{ T = 'Gestionnaire de périphériques'; D = 'Voir et réinstaller les pilotes des périphériques.'; Open = 'devmgmt.msc' }
+    @{ T = 'Restauration du système'; D = 'Revenir à un point de restauration précédent.'; Open = 'rstrui.exe' }
+)
+
+function Invoke-Repair {
+    param($R)
+    if ($R.Q) {
+        $a = [System.Windows.MessageBox]::Show($R.Q, $AppName, 'YesNo', 'Question')
+        if ("$a" -ne 'Yes') { return }
+    }
+    try {
+        if ($R.Open) {
+            if ($R.A) { Start-Process $R.Open -ArgumentList $R.A } else { Start-Process $R.Open }
+        } else {
+            $cmd = "`$Host.UI.RawUI.WindowTitle = '$AppName - $($R.T -replace "'", "''")'`nWrite-Host '$($R.T -replace "'", "''")' -ForegroundColor Cyan`n" + $R.C +
+                   "`nWrite-Host ''`nWrite-Host 'Terminé. Vous pouvez fermer cette fenêtre.' -ForegroundColor Green"
+            $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
+            $p = @{ FilePath = 'powershell.exe'; ArgumentList = "-NoProfile -ExecutionPolicy Bypass -NoExit -EncodedCommand $enc" }
+            if (-not $IsAdmin) { $p.Verb = 'RunAs' }
+            Start-Process @p
+        }
+        Set-Status "Lancé : $($R.T)"
+    } catch { Set-Status "Impossible de lancer « $($R.T) » : $($_.Exception.Message)" }
+}
+
+foreach ($r in $Repairs) {
+    $row = New-Object System.Windows.Controls.Grid
+    $row.Margin = '4,3'
+    $c1 = New-Object System.Windows.Controls.ColumnDefinition; $c1.Width = '300'
+    $c2 = New-Object System.Windows.Controls.ColumnDefinition
+    $row.ColumnDefinitions.Add($c1); $row.ColumnDefinitions.Add($c2)
+    $b = New-Object System.Windows.Controls.Button
+    $b.Content = $r.T
+    $b.Tag = $r
+    $b.HorizontalAlignment = 'Stretch'
+    if ($r.Open) { $b.Background = '#64748B' }
+    $b.Add_Click({ param($s, $e) Invoke-Repair $s.Tag })
+    $t = New-Object System.Windows.Controls.TextBlock
+    $t.Text = $r.D; $t.TextWrapping = 'Wrap'; $t.VerticalAlignment = 'Center'; $t.Margin = '10,0,0,0'
+    [System.Windows.Controls.Grid]::SetColumn($t, 1)
+    [void]$row.Children.Add($b); [void]$row.Children.Add($t)
+    [void]$Ui.PanelRepairs.Children.Add($row)
+}
+
+# ---------------------------------------------------------------- Configurateur : remplissage
+$script:Suppress = $false
+$script:Proposals = @()
+$PartDefs = [ordered]@{
+    cpu    = @{ Combo = 'CmbCpu';    Fmt = { param($x) "$($x.name)  ·  $($x.socket)  ·  $($x.price) €" } }
+    mb     = @{ Combo = 'CmbMb';     Fmt = { param($x) "$($x.name)  ·  $($x.socket) $($x.ramType) $($x.formFactor)$(if ($x.wifi) { ' Wi-Fi' })  ·  $($x.price) €" } }
+    ram    = @{ Combo = 'CmbRam';    Fmt = { param($x) "$($x.name)  ·  $($x.price) €" } }
+    gpu    = @{ Combo = 'CmbGpu';    Fmt = { param($x) if ($x.id -eq 'none') { $x.name } else { "$($x.name)  ·  $($x.length) mm  ·  $($x.price) €" } } }
+    ssd    = @{ Combo = 'CmbSsd';    Fmt = { param($x) "$($x.name)  ·  $($x.price) €" } }
+    psu    = @{ Combo = 'CmbPsu';    Fmt = { param($x) "$($x.name)  ·  $($x.price) €" } }
+    case   = @{ Combo = 'CmbCase';   Fmt = { param($x) "$($x.name)  ·  GPU max $($x.maxGpu) mm  ·  $($x.price) €" } }
+    cooler = @{ Combo = 'CmbCooler'; Fmt = { param($x) if ($x.id -eq 'stock') { $x.name } else { "$($x.name)  ·  $($x.tdpMax) W  ·  $($x.price) €" } } }
+}
+
+function Initialize-Builder {
+    $Ui.CmbUsage.ItemsSource = @('Gaming', 'Bureautique / Internet', 'Création (montage, 3D)', 'Streaming / polyvalent')
+    $Ui.CmbUsage.SelectedIndex = 0
+    $Ui.CmbPlatform.ItemsSource = @('Auto', 'AMD', 'Intel'); $Ui.CmbPlatform.SelectedIndex = 0
+    $Ui.CmbFormat.ItemsSource = @('Auto', 'ATX', 'mATX', 'ITX'); $Ui.CmbFormat.SelectedIndex = 0
+    $Ui.CmbDays.ItemsSource = @('Dernières 24 heures', '7 derniers jours', '30 derniers jours'); $Ui.CmbDays.SelectedIndex = 1
+    if (-not $script:Db) {
+        $Ui.TxtTotal.Text = 'Fichier composants.json introuvable ou invalide.'
+        $Ui.BtnGenerate.IsEnabled = $false
+        return
+    }
+    $src = @{
+        cpu = @($script:Db.cpus); mb = @($script:Db.motherboards); ram = @($script:Db.ram)
+        gpu = @($NoGpu) + @($script:Db.gpus); ssd = @($script:Db.storage); psu = @($script:Db.psus)
+        case = @($script:Db.cases); cooler = @($StockCooler) + @($script:Db.coolers)
+    }
+    foreach ($k in $PartDefs.Keys) {
+        $def = $PartDefs[$k]
+        $items = foreach ($x in $src[$k]) { [pscustomobject]@{ Label = (& $def.Fmt $x); Item = $x } }
+        $Ui[$def.Combo].ItemsSource = @($items)
+        $Ui[$def.Combo].Add_SelectionChanged({ if (-not $script:Suppress) { Update-BuildView } })
+    }
+}
+
+function Set-BuildInCombos {
+    param($B)
+    $script:Suppress = $true
+    foreach ($k in $PartDefs.Keys) {
+        $combo = $Ui[$PartDefs[$k].Combo]
+        $target = $B[$k]
+        $sel = $null
+        if ($target) { $sel = @($combo.ItemsSource) | Where-Object { $_.Item.id -eq $target.id } | Select-Object -First 1 }
+        $combo.SelectedItem = $sel
+    }
+    $script:Suppress = $false
+    Update-BuildView
+}
+
+function Get-CurrentBuild {
+    $b = @{}
+    foreach ($k in $PartDefs.Keys) {
+        $s = $Ui[$PartDefs[$k].Combo].SelectedItem
+        $b[$k] = if ($s) { $s.Item } else { $null }
+    }
+    $b
+}
+
+function Update-BuildView {
+    $b = Get-CurrentBuild
+    $checks = Test-Build $b
+    $Ui.GridBuildChecks.ItemsSource = @($checks)
+    $total = Get-BuildTotal $b
+    $crit = @($checks | Where-Object { $_.Gravite -eq 'Critique' }).Count
+    $warn = @($checks | Where-Object { $_.Gravite -eq 'Avertissement' }).Count
+    $state = if ($crit) { "✖ $crit incompatibilité(s)" } elseif ($warn) { "⚠ compatible, $warn point(s) d'attention" } else { '✔ compatible' }
+    $Ui.TxtTotal.Text = "Total : {0:N0} €   ·   {1}" -f $total, $state
+    $Ui.TxtTotal.Foreground = if ($crit) { '#B91C1C' } elseif ($warn) { '#B45309' } else { '#15803D' }
+    $info = @()
+    if ($b.cpu) {
+        $gpu = if ($b.gpu) { $b.gpu } else { $NoGpu }
+        $pw = Get-BuildPower $b.cpu $gpu
+        $info += "Consommation max estimée : $($pw.Need) W"
+        $usage = @('Gaming', 'Bureautique', 'Creation', 'Polyvalent')[[math]::Max(0, $Ui.CmbUsage.SelectedIndex)]
+        $info += 'Indice de performance ({0}) : {1:N0}' -f $Ui.CmbUsage.SelectedItem, (Get-BuildPerf $b.cpu $gpu (Get-UsageProfile $usage 1000))
+    }
+    $budget = 0
+    if ([int]::TryParse(($Ui.TxtBudget.Text -replace '[^\d]', ''), [ref]$budget) -and $budget -gt 0) {
+        $diff = $budget - $total
+        $info += if ($diff -ge 0) { "Reste sur le budget : $([int]$diff) €" } else { "Dépassement du budget : $([int](-$diff)) €" }
+    }
+    $Ui.TxtBuildInfo.Text = $info -join '   ·   '
+}
+
+# ---------------------------------------------------------------- Rapport HTML
+function Export-Report {
+    if (-not $script:Inventory) { [void][System.Windows.MessageBox]::Show('Lancez d''abord une analyse.', $AppName); return }
+    $dlg = New-Object Microsoft.Win32.SaveFileDialog
+    $dlg.Filter = 'Page web (*.html)|*.html'
+    $dlg.FileName = "Rapport-PC-$env:COMPUTERNAME-$((Get-Date).ToString('yyyy-MM-dd')).html"
+    $dlg.InitialDirectory = [Environment]::GetFolderPath('Desktop')
+    if (-not $dlg.ShowDialog()) { return }
+    function E($s) { [System.Net.WebUtility]::HtmlEncode("$s") }
+    function Table($rows, $cols, $heads) {
+        $h = '<table><tr>' + (($heads | ForEach-Object { "<th>$(E $_)</th>" }) -join '') + '</tr>'
+        foreach ($r in $rows) {
+            $cls = switch ($r.Gravite) { 'Critique' { 'c' } 'Avertissement' { 'w' } 'OK' { 'o' } default { '' } }
+            $h += "<tr class='$cls'>" + (($cols | ForEach-Object { "<td>$(E $r.$_)</td>" }) -join '') + '</tr>'
+        }
+        $h + '</table>'
+    }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append(@"
+<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>Rapport PC - $(E $env:COMPUTERNAME)</title>
+<style>body{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#0f172a;background:#f8fafc}h1{margin-bottom:0}h2{margin-top:28px;border-bottom:2px solid #2563eb;padding-bottom:4px}
+table{border-collapse:collapse;width:100%;background:#fff;font-size:13px}th,td{border:1px solid #e2e8f0;padding:6px 8px;text-align:left;vertical-align:top}th{background:#e2e8f0}
+tr.c td{background:#fee2e2}tr.w td{background:#fef3c7}tr.o td{background:#dcfce7}.muted{color:#64748b}</style></head><body>
+<h1>Rapport de diagnostic PC</h1><p class="muted">$(E $env:COMPUTERNAME) - généré le $((Get-Date).ToString('dd/MM/yyyy HH:mm')) par $AppName $AppVersion</p>
+"@)
+    [void]$sb.Append('<h2>Configuration</h2>' + (Table $Ui.GridInv.ItemsSource @('Categorie', 'Valeur') @('Composant', 'Détails')))
+    [void]$sb.Append('<h2>Compatibilité et défauts</h2>' + (Table $script:Issues @('Gravite', 'Categorie', 'Probleme', 'Solution') @('Gravité', 'Catégorie', 'Problème', 'Solution')))
+    if ($script:Logs) { [void]$sb.Append("<h2>Journaux Windows ($($script:Logs.Days) jours)</h2>" + (Table $script:Logs.Rows @('Gravite', 'Source', 'Id', 'Nombre', 'Derniere', 'Diagnostic', 'Solution') @('Gravité', 'Source', 'ID', 'Nb', 'Dernière', 'Diagnostic', 'Réparation'))) }
+    if (@($script:Drivers).Count) { [void]$sb.Append('<h2>Pilotes</h2>' + (Table $script:Drivers @('Gravite', 'Peripherique', 'Classe', 'Fournisseur', 'Version', 'Date', 'Remarque') @('Gravité', 'Périphérique', 'Classe', 'Fournisseur', 'Version', 'Date', 'Remarque'))) }
+    if (@($script:Updates).Count) { [void]$sb.Append('<h2>Mises à jour disponibles</h2>' + (Table $script:Updates @('Type', 'Titre', 'Taille') @('Type', 'Mise à jour', 'Taille'))) }
+    [void]$sb.Append('</body></html>')
+    [IO.File]::WriteAllText($dlg.FileName, $sb.ToString(), (New-Object System.Text.UTF8Encoding $true))
+    Set-Status "Rapport enregistré : $($dlg.FileName)"
+    Start-Process $dlg.FileName
+}
+
+# ---------------------------------------------------------------- Événements
+$Ui.BtnAll.Add_Click({ Start-InventoryScan; Start-LogScan; Start-DriverScan })
+$Ui.BtnExport.Add_Click({ Export-Report })
+$Ui.BtnLogs.Add_Click({ Start-LogScan })
+$Ui.BtnEventViewer.Add_Click({ Start-Process eventvwr.msc })
+$Ui.BtnReliability.Add_Click({ Start-Process perfmon.exe -ArgumentList '/rel' })
+$Ui.BtnDevMgr.Add_Click({ Start-Process devmgmt.msc })
+$Ui.BtnWuOpen.Add_Click({ Start-Process 'ms-settings:windowsupdate' })
+$Ui.BtnWuOptional.Add_Click({ Start-Process 'ms-settings:windowsupdate-optionalupdates' })
+$Ui.GridLogs.Add_MouseDoubleClick({
+    $it = $Ui.GridLogs.SelectedItem
+    if ($it -and $it.Message) { [void][System.Windows.MessageBox]::Show(($it.Message.Substring(0, [math]::Min(3000, $it.Message.Length))), "$($it.Source) - ID $($it.Id)") }
+})
+
+function Start-DriverScan {
+    Start-Background -Status 'Analyse des pilotes (peut prendre 10 à 30 s)…' -Work { ,@(Get-DriverReport) } -OnDone {
+        param($r)
+        $script:Drivers = @($r)
+        $Ui.GridDrivers.ItemsSource = $script:Drivers
+        $c = @($script:Drivers | Where-Object { $_.Gravite -eq 'Critique' }).Count
+        $w = @($script:Drivers | Where-Object { $_.Gravite -eq 'Avertissement' }).Count
+        $Ui.TxtDrivers.Text = "Pilotes : $($script:Drivers.Count) pilotes constructeur analysés - $c en erreur, $w à mettre à jour."
+        Set-Status 'Analyse des pilotes terminée.'
+    }
+}
+$Ui.BtnDrivers.Add_Click({ Start-DriverScan })
+
+$Ui.BtnWuSearch.Add_Click({
+    $Ui.BtnWuSearch.IsEnabled = $false
+    $Ui.TxtUpdates.Text = 'Recherche des mises à jour en cours (1 à 5 minutes)…'
+    Start-Background -Status 'Recherche Windows Update en cours…' -Work { ,@(Search-WinUpdates) } -OnDone {
+        param($r)
+        $Ui.BtnWuSearch.IsEnabled = $true
+        $script:Updates = @($r | Where-Object { $_ })
+        $Ui.GridUpdates.ItemsSource = $script:Updates
+        $nd = @($script:Updates | Where-Object { $_.Type -eq 'Pilote' }).Count
+        $Ui.TxtUpdates.Text = if ($script:Updates.Count) { "$($script:Updates.Count) mise(s) à jour disponible(s) dont $nd pilote(s). Sélectionner puis « Installer la sélection » (Ctrl+clic pour plusieurs)." } else { '✔ Windows et les pilotes distribués par Windows Update sont à jour.' }
+        $canInstall = ($script:Updates.Count -gt 0 -and $IsAdmin)
+        $Ui.BtnWuInstall.IsEnabled = $canInstall
+        $Ui.BtnWuAll.IsEnabled = $canInstall
+        Set-Status 'Recherche des mises à jour terminée.'
+    }
+})
+
+function Start-WuInstall {
+    param($Items)
+    $ids = @($Items | ForEach-Object { $_.Id })
+    if (-not $ids.Count) { [void][System.Windows.MessageBox]::Show('Sélectionner au moins une mise à jour.', $AppName); return }
+    $a = [System.Windows.MessageBox]::Show("Installer $($ids.Count) mise(s) à jour ? Le téléchargement et l'installation peuvent prendre du temps.", $AppName, 'YesNo', 'Question')
+    if ("$a" -ne 'Yes') { return }
+    $Ui.BtnWuInstall.IsEnabled = $false
+    $Ui.BtnWuAll.IsEnabled = $false
+    $Ui.BtnWuSearch.IsEnabled = $false
+    $Ui.TxtUpdates.Text = 'Téléchargement et installation en cours… ne pas éteindre le PC.'
+    Start-Background -Status 'Installation des mises à jour…' -Arg $ids -Work { Install-WinUpdates -Ids $JobArg } -OnDone {
+        param($r)
+        $Ui.BtnWuSearch.IsEnabled = $true
+        $msg = "$($r.Text)"
+        if ($r.Reboot) { $msg += "`n`nUn redémarrage est nécessaire pour terminer." }
+        $Ui.TxtUpdates.Text = 'Installation terminée. Relancer la recherche pour actualiser la liste.'
+        Set-Status 'Installation des mises à jour terminée.'
+        [void][System.Windows.MessageBox]::Show($msg, $AppName)
+    }
+}
+$Ui.BtnWuInstall.Add_Click({ Start-WuInstall @($Ui.GridUpdates.SelectedItems) })
+$Ui.BtnWuAll.Add_Click({ Start-WuInstall @($script:Updates) })
+
+$Ui.BtnWinget.Add_Click({
+    if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
+        [void][System.Windows.MessageBox]::Show("winget n'est pas installé. Installez « App Installer » depuis le Microsoft Store.", $AppName)
+        Start-Process 'ms-windows-store://pdp/?productid=9NBLGGH4NNS1'
+        return
+    }
+    Invoke-Repair @{ T = 'Mise à jour des applications (winget)'
+        C = "winget upgrade --include-unknown --accept-source-agreements`nWrite-Host ''`nRead-Host 'Appuyez sur Entrée pour TOUT mettre à jour (ou fermez la fenêtre pour annuler)'`nwinget upgrade --all --include-unknown --accept-source-agreements --accept-package-agreements" }
+})
+
+$Ui.BtnGpuSite.Add_Click({
+    $names = if ($script:Inventory) { (@($script:Inventory.Gpus) | ForEach-Object { $_.Name }) -join ' ' } else { (Get-SafeCim Win32_VideoController | ForEach-Object { $_.Name }) -join ' ' }
+    $opened = $false
+    if ($names -match 'NVIDIA|GeForce|Quadro') { Start-Process 'https://www.nvidia.com/fr-fr/software/nvidia-app/'; $opened = $true }
+    if ($names -match 'AMD|Radeon') { Start-Process 'https://www.amd.com/fr/support/download/drivers.html'; $opened = $true }
+    if ($names -match 'Intel') { Start-Process 'https://www.intel.fr/content/www/fr/fr/support/detect.html'; $opened = $true }
+    if (-not $opened) { Start-Process 'ms-settings:windowsupdate' }
+})
+
+$Ui.BtnBoardSite.Add_Click({
+    $bb = if ($script:Inventory) { $script:Inventory.Board } else { $null }
+    $sys = if ($script:Inventory) { $script:Inventory.System } else { $null }
+    $maker = "$($bb.Maker) $($sys.Maker)"
+    $q = [uri]::EscapeDataString("$($bb.Maker) $($bb.Product) drivers BIOS support")
+    $url = switch -Regex ($maker) {
+        'ASUS'            { "https://www.asus.com/fr/support/" }
+        'Micro-Star|MSI'  { "https://fr.msi.com/support" }
+        'Gigabyte'        { "https://www.gigabyte.com/fr/Support" }
+        'ASRock'          { "https://www.asrock.com/support/index.fr.asp" }
+        'Dell'            { "https://www.dell.com/support/home/fr-fr" }
+        'HP|Hewlett'      { "https://support.hp.com/fr-fr/drivers" }
+        'Lenovo'          { "https://pcsupport.lenovo.com/fr/fr" }
+        'Acer'            { "https://www.acer.com/fr-fr/support/drivers-and-manuals" }
+        default           { "https://www.bing.com/search?q=$q" }
+    }
+    if ($bb -and $bb.Product) { [System.Windows.Clipboard]::SetText("$($bb.Maker) $($bb.Product)"); Set-Status "Modèle « $($bb.Maker) $($bb.Product) » copié : collez-le dans la recherche du site." }
+    Start-Process $url
+})
+
+# Configurateur
+$Ui.BtnGenerate.Add_Click({
+    $budget = 0
+    if (-not [int]::TryParse(($Ui.TxtBudget.Text -replace '[^\d]', ''), [ref]$budget) -or $budget -lt 300) {
+        [void][System.Windows.MessageBox]::Show('Indiquer un budget en euros (300 € minimum).', $AppName); return
+    }
+    $usage = @('Gaming', 'Bureautique', 'Creation', 'Polyvalent')[[math]::Max(0, $Ui.CmbUsage.SelectedIndex)]
+    $res = New-Builds -Budget $budget -Usage $usage -Platform $Ui.CmbPlatform.SelectedItem -Format $Ui.CmbFormat.SelectedItem -Wifi ([bool]$Ui.ChkWifi.IsChecked)
+    $script:Proposals = @($res.Builds)
+    if (-not $script:Proposals.Count) {
+        $min = if ($res.MinTotal -lt [double]::MaxValue) { " (minimum estimé avec ces critères : $([int]$res.MinTotal) €)" } else { '' }
+        $Ui.CmbProposal.ItemsSource = $null
+        $Ui.TxtTotal.Text = "Aucune configuration possible avec ce budget$min."
+        $Ui.TxtTotal.Foreground = '#B91C1C'
+        return
+    }
+    $Ui.CmbProposal.ItemsSource = @($script:Proposals | ForEach-Object { '{0}  -  {1:N0} €' -f $_.label, $_.total })
+    $Ui.CmbProposal.SelectedIndex = 0
+    Set-Status "$($script:Proposals.Count) configuration(s) générée(s) pour $budget €."
+})
+$Ui.CmbProposal.Add_SelectionChanged({
+    $i = $Ui.CmbProposal.SelectedIndex
+    if ($i -ge 0 -and $i -lt $script:Proposals.Count) { Set-BuildInCombos $script:Proposals[$i] }
+})
+$Ui.TxtBudget.Add_TextChanged({ if ($Ui.CmbCpu.SelectedItem) { Update-BuildView } })
+$Ui.BtnCopyBuild.Add_Click({
+    $b = Get-CurrentBuild
+    $lines = foreach ($k in $PartDefs.Keys) {
+        $lbl = @{ cpu = 'Processeur'; mb = 'Carte mère'; ram = 'Mémoire'; gpu = 'Carte graphique'; ssd = 'Stockage'; psu = 'Alimentation'; case = 'Boîtier'; cooler = 'Refroidissement' }[$k]
+        if ($b[$k]) { '{0,-16}: {1} - {2} €' -f $lbl, $b[$k].name, $b[$k].price }
+    }
+    $lines += ('Total           : {0:N0} €' -f (Get-BuildTotal $b))
+    [System.Windows.Clipboard]::SetText(($lines -join "`r`n"))
+    Set-Status 'Liste des composants copiée dans le presse-papiers.'
+})
+$Ui.BtnOpenDb.Add_Click({ if (Test-Path $DbPath) { Start-Process notepad.exe -ArgumentList "`"$DbPath`"" } })
+
+# ---------------------------------------------------------------- Démarrage
+Initialize-Builder
+$Window.Add_ContentRendered({ Start-InventoryScan; Start-LogScan })
+$Window.Add_Closed({ $JobTimer.Stop(); foreach ($j in @($script:Jobs)) { try { $j.PS.Stop(); $j.RS.Close() } catch { } } })
+[void]$Window.ShowDialog()
