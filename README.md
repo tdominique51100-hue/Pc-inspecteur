@@ -52,6 +52,13 @@ Dans les onglets Santé, Compatibilité, Journaux et Pilotes, chaque ligne en d�
 - **📋 Comment faire** quand l'intervention est manuelle (dépoussiérer, remplacer une pièce…) : les étapes sont affichées et peuvent être copiées.
 - **🤖 Demander à Claude** pour une explication détaillée du problème.
 
+## Masquer les défauts déjà vus
+
+- **Journaux et santé**, bouton **✔ Marquer comme vu** : les erreurs déjà présentes ne sont plus affichées ni comptées dans l'onglet Santé (écrans bleus, coupures…). Seules les nouvelles erreurs apparaissent ensuite. Les journaux de Windows ne sont pas effacés.
+- Dans la fenêtre de solution de chaque ligne, **✔ Masquer ce défaut** le retire de la liste. Il réapparaît s'il se reproduit : nouvelle occurrence dans les journaux, ou changement d'état d'un composant.
+- La case **Afficher les masqués** (en haut) permet de tout revoir. Le bouton **Tout réafficher** (onglet Journaux) annule tous les masquages.
+- Les choix sont propres à chaque PC et sont enregistrés dans `%LOCALAPPDATA%\PCInspecteur\vus.json`.
+
 ## Assistant Claude
 
 Le bouton **🤖 Demander à Claude** (en haut de la fenêtre) ouvre un assistant. Le diagnostic du PC peut y être joint : matériel et défauts détectés, sans nom ni fichier personnel. Deux modes :

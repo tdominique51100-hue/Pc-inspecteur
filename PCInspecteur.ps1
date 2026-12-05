@@ -23,7 +23,7 @@ $ScriptDir  = if ($AppDir) { $AppDir } else { Split-Path -Parent $ScriptPath }
 if (-not $DataDir) { $DataDir = $ScriptDir }
 try { if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null } } catch { $DataDir = $ScriptDir }
 $AppName    = 'PC Inspecteur'
-$AppVersion = '1.2.1'
+$AppVersion = '1.3'
 
 # ---------------------------------------------------------------------------
 #  Élévation administrateur + mode STA (obligatoire pour WPF)
@@ -702,8 +702,9 @@ $KnownEvents = @{
 }
 
 function Get-LogAnalysis {
-    param([int]$Days = 7)
+    param([int]$Days = 7, $Since)
     $start = (Get-Date).AddDays(-$Days)
+    if ($Since -and [datetime]$Since -gt $start) { $start = [datetime]$Since }   # erreurs antérieures marquées comme vues
     $evs = New-Object System.Collections.ArrayList
     foreach ($q in @(
             @{ LogName = 'System';      Level = 1, 2, 3; StartTime = $start },
@@ -734,7 +735,7 @@ function Get-LogAnalysis {
                 $last = $ag.Group | Sort-Object TimeCreated -Descending | Select-Object -First 1
                 $sev = if ($ag.Count -ge 3) { 'Avertissement' } else { 'Info' }
                 [void]$rows.Add([pscustomobject]@{ Icone = $SevIcon[$sev]; Gravite = $sev; Source = 'Application Error'; Id = 1000
-                    Nombre = $ag.Count; Derniere = $last.TimeCreated.ToString('dd/MM HH:mm')
+                    Nombre = $ag.Count; Derniere = $last.TimeCreated.ToString('dd/MM HH:mm'); Quand = $last.TimeCreated
                     Diagnostic = "Plantage de l'application « $($ag.Name) »."; Solution = $known[2]; Message = "$($last.Message)" })
             }
             continue
@@ -765,7 +766,7 @@ function Get-LogAnalysis {
 
         [void]$rows.Add([pscustomobject]@{
             Icone = $SevIcon[$sev]; Gravite = $sev; Source = $first.ProviderName; Id = $first.Id; Nombre = $g.Count
-            Derniere = $first.TimeCreated.ToString('dd/MM HH:mm'); Diagnostic = $diag; Solution = $sol; Message = $msg
+            Derniere = $first.TimeCreated.ToString('dd/MM HH:mm'); Quand = $first.TimeCreated; Diagnostic = $diag; Solution = $sol; Message = $msg
         })
     }
 
@@ -781,7 +782,7 @@ function Get-LogAnalysis {
         $last = ($c.Group | Sort-Object Date -Descending | Select-Object -First 1).Date
         [void]$rows.Add([pscustomobject]@{
             Icone = $SevIcon['Critique']; Gravite = 'Critique'; Source = 'Écran bleu'; Id = $c.Name; Nombre = $c.Count
-            Derniere = $last.ToString('dd/MM HH:mm'); Diagnostic = "Code d'arrêt $($c.Name) : $(Get-BugcheckInfo $c.Name)"
+            Derniere = $last.ToString('dd/MM HH:mm'); Quand = $last; Diagnostic = "Code d'arrêt $($c.Name) : $(Get-BugcheckInfo $c.Name)"
             Solution = 'Analyser les fichiers C:\Windows\Minidump avec WinDbg (Microsoft Store) ou BlueScreenView pour identifier le pilote en cause.'
             Message = ''
         })
@@ -1356,6 +1357,7 @@ function New-Builds {
           <TextBlock x:Name="TxtAdmin" Foreground="#94A3B8" Margin="18,0,0,0" VerticalAlignment="Center"/>
         </StackPanel>
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+          <CheckBox x:Name="ChkShowHidden" Content="Afficher les masqués" Foreground="White" VerticalAlignment="Center" Margin="6,0,10,0" ToolTip="Afficher aussi les défauts marqués comme vus"/>
           <Button x:Name="BtnUpdate" Content="Mises à jour" Background="#64748B" ToolTip="Vérifier s'il existe une nouvelle version de PC Inspecteur"/>
           <Button x:Name="BtnShot" Content="📷 Capture" Background="#64748B" ToolTip="Capture de la fenêtre : copiée dans le presse-papiers et enregistrée sur le Bureau"/>
           <Button x:Name="BtnClaude" Content="🤖 Demander à Claude" Background="#D97757"/>
@@ -1541,6 +1543,8 @@ function New-Builds {
             <Button x:Name="BtnLogs" Content="Analyser les journaux"/>
             <Button x:Name="BtnEventViewer" Content="Observateur d'événements" Background="#64748B"/>
             <Button x:Name="BtnReliability" Content="Moniteur de fiabilité" Background="#64748B"/>
+            <Button x:Name="BtnLogsSeen" Content="✔ Marquer comme vu" Background="#0F766E" ToolTip="Masque les erreurs actuelles : seules les nouvelles erreurs seront affichées (les journaux de Windows ne sont pas effacés)"/>
+            <Button x:Name="BtnLogsAll" Content="Tout réafficher" Background="#64748B"/>
           </WrapPanel>
           <TextBlock x:Name="TxtLogSummary" DockPanel.Dock="Top" Margin="6" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap"/>
           <TextBlock DockPanel.Dock="Bottom" Margin="6,2" Foreground="#64748B" Text="Bouton « Corriger » ou double-clic sur une ligne : solution détaillée, message complet de l'événement et correction automatique quand c'est possible."/>
@@ -1724,14 +1728,17 @@ function Show-Inventory {
 }
 
 function Show-Compat {
-    param($Issues)
-    Add-FixInfo $Issues 'compat'
+    param($All)
+    Add-FixInfo $All 'compat'
+    $Issues = Select-Visible $All 'compat'
+    $nh = Get-HiddenCount $All 'compat'
     $Ui.GridCompat.ItemsSource = @($Issues)
     $c = @($Issues | Where-Object { $_.Gravite -eq 'Critique' }).Count
     $w = @($Issues | Where-Object { $_.Gravite -eq 'Avertissement' }).Count
     $i = @($Issues | Where-Object { $_.Gravite -eq 'Info' }).Count
     $Ui.TxtCompatSummary.Text = if ($c -eq 0 -and $w -eq 0) { "✔ Aucun défaut de compatibilité important ($i information(s))." }
                                else { "$c problème(s) critique(s), $w avertissement(s), $i information(s)." }
+    if ($nh) { $Ui.TxtCompatSummary.Text += "  ($nh masqué(s))" }
     $Ui.TxtCompatSummary.Foreground = if ($c -gt 0) { '#B91C1C' } elseif ($w -gt 0) { '#B45309' } else { '#15803D' }
 }
 
@@ -1740,13 +1747,16 @@ function Update-Health {
     if (-not $script:Inventory) { return }
     try { $script:Health = @(Get-HealthReport $script:Inventory $script:Logs) } catch { Set-Status "Bilan de santé : $($_.Exception.Message)"; return }
     Add-FixInfo $script:Health 'health'
-    $Ui.GridHealth.ItemsSource = $script:Health
-    $c = @($script:Health | Where-Object { $_.Gravite -eq 'Critique' }).Count
-    $w = @($script:Health | Where-Object { $_.Gravite -eq 'Avertissement' }).Count
+    $vis = Select-Visible $script:Health 'health'
+    $nh = Get-HiddenCount $script:Health 'health'
+    $Ui.GridHealth.ItemsSource = $vis
+    $c = @($vis | Where-Object { $_.Gravite -eq 'Critique' }).Count
+    $w = @($vis | Where-Object { $_.Gravite -eq 'Avertissement' }).Count
     $txt = if ($c) { "⛔ $c composant(s) défaillant(s) ou à traiter, $w à surveiller." }
            elseif ($w) { "⚠ $w composant(s) à surveiller, le reste est en bon état." }
            else { '✔ Tous les composants analysés sont en bon état.' }
     if (-not $script:Logs) { $txt += '  (analyse des journaux en cours…)' }
+    if ($nh) { $txt += "  ($nh masqué(s))" }
     $Ui.TxtHealthSummary.Text = $txt
     $Ui.TxtHealthSummary.Foreground = if ($c) { '#B91C1C' } elseif ($w) { '#B45309' } else { '#15803D' }
 }
@@ -1769,20 +1779,33 @@ function Start-InventoryScan {
 
 function Start-LogScan {
     $days = @(1, 7, 30)[[math]::Max(0, $Ui.CmbDays.SelectedIndex)]
-    Start-Background -Status 'Analyse des journaux Windows…' -Arg $days -Work { Get-LogAnalysis -Days $JobArg } -OnDone {
+    $since = $(if ($Ui.ChkShowHidden.IsChecked) { $null } else { $script:Seen.LogsSince })
+    Start-Background -Status 'Analyse des journaux Windows…' -Arg @{ Days = $days; Since = $since } -Work { Get-LogAnalysis -Days $JobArg.Days -Since $JobArg.Since } -OnDone {
         param($r)
         if (-not $r) { return }
         $script:Logs = $r
-        Add-FixInfo $r.Rows 'logs'
-        $Ui.GridLogs.ItemsSource = @($r.Rows)
-        $txt = "$($r.Total) événements d'erreur/avertissement sur $($r.Days) jour(s) : $($r.Critical) problème(s) critique(s), $($r.Warnings) avertissement(s)"
-        if ($r.Bsod) { $txt += " · $($r.Bsod) écran(s) bleu(s)" }
-        if ($r.Dumps) { $txt += " · $($r.Dumps) fichier(s) minidump" }
-        $Ui.TxtLogSummary.Text = $txt + '.'
-        $Ui.TxtLogSummary.Foreground = if ($r.Critical) { '#B91C1C' } elseif ($r.Warnings) { '#B45309' } else { '#15803D' }
+        Show-Logs $r
         Update-Health
         Set-Status 'Analyse des journaux terminée.'
     }
+}
+
+function Show-Logs {
+    param($r)
+    Add-FixInfo $r.Rows 'logs'
+    $vis = Select-Visible $r.Rows 'logs'
+    $nh = Get-HiddenCount $r.Rows 'logs'
+    $Ui.GridLogs.ItemsSource = $vis
+    $crit = @($vis | Where-Object { $_.Gravite -eq 'Critique' }).Count
+    $warn = @($vis | Where-Object { $_.Gravite -eq 'Avertissement' }).Count
+    $txt = "$($r.Total) événements d'erreur/avertissement sur $($r.Days) jour(s) : $crit problème(s) critique(s), $warn avertissement(s)"
+    if ($r.Bsod) { $txt += " · $($r.Bsod) écran(s) bleu(s)" }
+    if ($r.Dumps) { $txt += " · $($r.Dumps) fichier(s) minidump" }
+    $txt += '.'
+    if ($script:Seen.LogsSince -and -not $Ui.ChkShowHidden.IsChecked) { $txt += "  Erreurs comptées depuis le $($script:Seen.LogsSince.ToString('dd/MM/yyyy HH:mm')) (les précédentes sont marquées comme vues)." }
+    if ($nh) { $txt += "  ($nh masquée(s))" }
+    $Ui.TxtLogSummary.Text = $txt
+    $Ui.TxtLogSummary.Foreground = if ($crit) { '#B91C1C' } elseif ($warn) { '#B45309' } else { '#15803D' }
 }
 
 # ---------------------------------------------------------------- Réparations
@@ -2242,13 +2265,20 @@ function Start-DriverScan {
     Start-Background -Status 'Analyse des pilotes (peut prendre 10 à 30 s)…' -Work { ,@(Get-DriverReport) } -OnDone {
         param($r)
         $script:Drivers = @($r)
-        Add-FixInfo $script:Drivers 'drivers'
-        $Ui.GridDrivers.ItemsSource = $script:Drivers
-        $c = @($script:Drivers | Where-Object { $_.Gravite -eq 'Critique' }).Count
-        $w = @($script:Drivers | Where-Object { $_.Gravite -eq 'Avertissement' }).Count
-        $Ui.TxtDrivers.Text = "Pilotes : $($script:Drivers.Count) pilotes constructeur analysés - $c en erreur, $w à mettre à jour."
+        Show-Drivers $script:Drivers
         Set-Status 'Analyse des pilotes terminée.'
     }
+}
+
+function Show-Drivers {
+    param($All)
+    Add-FixInfo $All 'drivers'
+    $vis = Select-Visible $All 'drivers'
+    $nh = Get-HiddenCount $All 'drivers'
+    $Ui.GridDrivers.ItemsSource = $vis
+    $c = @($vis | Where-Object { $_.Gravite -eq 'Critique' }).Count
+    $w = @($vis | Where-Object { $_.Gravite -eq 'Avertissement' }).Count
+    $Ui.TxtDrivers.Text = "Pilotes : $(@($All).Count) pilotes constructeur analysés - $c en erreur, $w à mettre à jour.$(if ($nh) { "  ($nh masqué(s))" })"
 }
 $Ui.BtnDrivers.Add_Click({ Start-DriverScan })
 
@@ -2608,6 +2638,99 @@ function Save-WindowShot {
 $Ui.BtnShot.Add_Click({ Save-WindowShot })
 
 
+# ---------------------------------------------------------------- Défauts déjà vus (masqués)
+# Propre à chaque PC (les journaux sont ceux de ce PC) : %LOCALAPPDATA%\PCInspecteur\vus.json
+$SeenPath = Join-Path $env:LOCALAPPDATA 'PCInspecteur\vus.json'
+$script:Seen = @{ LogsSince = $null; Hidden = @{} }
+try {
+    if (Test-Path $SeenPath) {
+        $j = Get-Content $SeenPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($j.LogsSince) { $script:Seen.LogsSince = [datetime]::Parse($j.LogsSince, [Globalization.CultureInfo]::InvariantCulture) }
+        if ($j.Hidden) { foreach ($p in $j.Hidden.PSObject.Properties) { $script:Seen.Hidden[$p.Name] = [datetime]::Parse($p.Value, [Globalization.CultureInfo]::InvariantCulture) } }
+    }
+} catch { }
+
+function Save-Seen {
+    $h = [ordered]@{}
+    foreach ($k in $script:Seen.Hidden.Keys) { $h[$k] = $script:Seen.Hidden[$k].ToString('o') }
+    $o = [ordered]@{ LogsSince = $(if ($script:Seen.LogsSince) { $script:Seen.LogsSince.ToString('o') } else { $null }); Hidden = $h }
+    try { New-Item -ItemType Directory -Path (Split-Path $SeenPath) -Force | Out-Null; $o | ConvertTo-Json -Depth 4 | Set-Content $SeenPath -Encoding UTF8 } catch { }
+}
+
+function Get-SeenKey {
+    param($Row, [string]$Kind)
+    switch ($Kind) {
+        'compat'  { "compat|$($Row.Categorie)|$($Row.Probleme)" }
+        'health'  { "health|$($Row.Composant)|$($Row.Gravite)" }   # réapparaît si l'état du composant change
+        'logs'    { "logs|$($Row.Source)|$($Row.Id)|$(if ($Row.Source -eq 'Application Error') { $Row.Diagnostic })" }
+        'drivers' { "drivers|$($Row.Peripherique)|$($Row.Remarque)" }
+    }
+}
+
+function Test-RowHidden {
+    param($Row, [string]$Kind)
+    if ($Row.Gravite -eq 'OK') { return $false }
+    $k = Get-SeenKey $Row $Kind
+    if (-not $script:Seen.Hidden.ContainsKey($k)) { return $false }
+    # Journaux : une nouvelle occurrence après le masquage fait réapparaître la ligne
+    if ($Kind -eq 'logs' -and $Row.Quand -and $Row.Quand -gt $script:Seen.Hidden[$k]) { return $false }
+    $true
+}
+
+function Select-Visible {
+    param($Rows, [string]$Kind)
+    $all = @($Rows | Where-Object { $_ })
+    foreach ($r in $all) { $r | Add-Member -NotePropertyName SeenKind -NotePropertyValue $Kind -Force }
+    if ($Ui.ChkShowHidden.IsChecked) { return , $all }
+    , @($all | Where-Object { -not (Test-RowHidden $_ $Kind) })
+}
+
+function Get-HiddenCount {
+    param($Rows, [string]$Kind)
+    @($Rows | Where-Object { $_ -and (Test-RowHidden $_ $Kind) }).Count
+}
+
+function Hide-Row {
+    param($Row)
+    if (-not $Row.SeenKind) { return }
+    $script:Seen.Hidden[(Get-SeenKey $Row $Row.SeenKind)] = Get-Date
+    Save-Seen
+    Update-AllGrids
+    Set-Status 'Défaut masqué. Cocher « Afficher les masqués » pour le revoir.'
+}
+
+function Show-Row {
+    param($Row)
+    [void]$script:Seen.Hidden.Remove((Get-SeenKey $Row $Row.SeenKind))
+    Save-Seen
+    Update-AllGrids
+}
+
+function Update-AllGrids {
+    if ($script:Issues) { Show-Compat $script:Issues }
+    Update-Health
+    if ($script:Logs) { Show-Logs $script:Logs }
+    if ($script:Drivers) { Show-Drivers $script:Drivers }
+}
+
+$Ui.ChkShowHidden.Add_Click({ Update-AllGrids; if ($script:Seen.LogsSince) { Start-LogScan } })
+$Ui.BtnLogsSeen.Add_Click({
+    $a = [System.Windows.MessageBox]::Show("Marquer toutes les erreurs actuelles des journaux comme vues ?`n`nElles ne seront plus affichées ni comptées dans l'onglet Santé (écrans bleus, coupures…) : seules les nouvelles erreurs apparaîtront.`nLes journaux de Windows ne sont pas effacés.", $AppName, 'YesNo', 'Question')
+    if ("$a" -ne 'Yes') { return }
+    $script:Seen.LogsSince = Get-Date
+    Save-Seen
+    Start-LogScan
+})
+$Ui.BtnLogsAll.Add_Click({
+    $script:Seen.LogsSince = $null
+    foreach ($k in @($script:Seen.Hidden.Keys)) { [void]$script:Seen.Hidden.Remove($k) }
+    Save-Seen
+    Start-LogScan
+    Update-AllGrids
+    Set-Status 'Tous les défauts masqués sont de nouveau affichés.'
+})
+
+
 # ---------------------------------------------------------------- Solutions : un remède pour chaque défaut
 function Invoke-RepairById {
     param([string]$Id, [switch]$WithRestore)
@@ -2806,6 +2929,7 @@ function Add-FixInfo {
       <CheckBox x:Name="SRestore" IsChecked="True" Margin="0,0,0,12" Content="Créer d'abord un point de restauration (conseillé)"/>
       <WrapPanel HorizontalAlignment="Right">
         <Button x:Name="SRun" Padding="14,7" Margin="4" Background="#16A34A" Foreground="White" BorderThickness="0" FontWeight="SemiBold"/>
+        <Button x:Name="SHide" Padding="12,7" Margin="4"/>
         <Button x:Name="SAsk" Content="🤖 Demander à Claude" Padding="12,7" Margin="4"/>
         <Button x:Name="SCopy" Content="Copier la solution" Padding="12,7" Margin="4"/>
         <Button x:Name="SClose" Content="Fermer" Padding="12,7" Margin="4" IsCancel="True"/>
@@ -2829,7 +2953,7 @@ function Show-Solution {
     $dlg = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $SolutionXaml))
     $dlg.Owner = $Window
     if (Test-Path $IconPath) { try { $dlg.Icon = $Window.Icon } catch { } }
-    $f = @{}; foreach ($n in 'STitle', 'SProb', 'SSol', 'SAuto', 'SMsg', 'SRestore', 'SRun', 'SAsk', 'SCopy', 'SClose') { $f[$n] = $dlg.FindName($n) }
+    $f = @{}; foreach ($n in 'STitle', 'SProb', 'SSol', 'SAuto', 'SMsg', 'SRestore', 'SRun', 'SHide', 'SAsk', 'SCopy', 'SClose') { $f[$n] = $dlg.FindName($n) }
     $f.STitle.Text = "$title"
     $f.SProb.Text = "$prob"
     $f.SSol.Text = "$sol"
@@ -2846,6 +2970,14 @@ function Show-Solution {
     $script:SolCtx = @{ Fix = $fix; Item = $Item; Dlg = $dlg; F = $f; Text = "$title`r`nProblème : $prob`r`nSolution : $sol" }
     $f.SCopy.Add_Click({ [System.Windows.Clipboard]::SetText($script:SolCtx.Text); Set-Status 'Solution copiée dans le presse-papiers.' })
     $f.SClose.Add_Click({ $script:SolCtx.Dlg.Close() })
+    if ($Item.SeenKind -and $Item.Gravite -ne 'OK') {
+        $f.SHide.Content = if (Test-RowHidden $Item $Item.SeenKind) { '👁 Réafficher ce défaut' } else { '✔ Masquer ce défaut (déjà vu)' }
+        $f.SHide.Add_Click({
+            $it = $script:SolCtx.Item
+            $script:SolCtx.Dlg.Close()
+            if (Test-RowHidden $it $it.SeenKind) { Show-Row $it } else { Hide-Row $it }
+        })
+    } else { $f.SHide.Visibility = 'Collapsed' }
     $f.SAsk.Add_Click({
         $q = "J'ai ce problème : $($script:SolCtx.Text -replace "`r`n", ' - '). Peux-tu m'expliquer la cause probable et comment le résoudre pas à pas ?"
         $script:SolCtx.Dlg.Close(); Show-Claude $q
