@@ -9,6 +9,13 @@
 param([switch]$NoElevate, [string]$DataDir)
 
 $ErrorActionPreference = 'Continue'
+# Les erreurs inattendues sont notées dans erreur-demarrage.log ; si la fenêtre n'a pas pu s'ouvrir, elles sont affichées.
+$StartupLog = Join-Path $env:LOCALAPPDATA 'PCInspecteur\erreur-demarrage.log'
+trap {
+    $m = "$(Get-Date -Format 'dd/MM/yyyy HH:mm:ss') - $($_.Exception.Message) - ligne $($_.InvocationInfo.ScriptLineNumber) : $("$($_.InvocationInfo.Line)".Trim())"
+    try { New-Item -ItemType Directory -Path (Split-Path $StartupLog) -Force | Out-Null; Add-Content -Path $StartupLog -Value $m -Encoding UTF8 } catch { }
+    continue
+}
 $ScriptPath = $MyInvocation.MyCommand.Path
 $ScriptDir  = Split-Path -Parent $ScriptPath
 # Dossier des données (prix, configurations) : à côté de l'exe sur une clé USB, sinon à côté du script
@@ -2870,4 +2877,9 @@ foreach ($gn in 'GridCompat', 'GridHealth', 'GridLogs', 'GridDrivers') {
 Initialize-Builder
 $Window.Add_ContentRendered({ Start-InventoryScan; Start-LogScan })
 $Window.Add_Closed({ $JobTimer.Stop(); foreach ($j in @($script:Jobs)) { try { $j.PS.Stop(); $j.RS.Close() } catch { } } })
-[void]$Window.ShowDialog()
+if ($Window) { [void]$Window.ShowDialog() }
+else {
+    $m = if (Test-Path $StartupLog) { (Get-Content $StartupLog -Encoding UTF8 | Select-Object -Last 5) -join "`r`n`r`n" } else { 'Erreur inconnue.' }
+    [void][System.Windows.Forms.MessageBox]::Show("PC Inspecteur n'a pas pu ouvrir sa fenêtre :`r`n`r`n$m`r`n`r`nDétails : $StartupLog", 'PC Inspecteur', 'OK', 'Error')
+    exit 2
+}

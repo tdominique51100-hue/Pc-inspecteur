@@ -1,6 +1,6 @@
 // Lanceur « PC Inspecteur.exe »
 // Embarque PCInspecteur.ps1, composants.json et icone.ico. Le programme est extrait dans
-// %TEMP%\PCInspecteur ; les données (prix, configurations) vont dans le dossier caché
+// %LOCALAPPDATA%\PCInspecteur ; les données (prix, configurations) vont dans le dossier caché
 // « PC Inspecteur - données » à côté de l'exe (usage portable sur clé USB), ou dans
 // %LOCALAPPDATA%\PCInspecteur si cet emplacement est en lecture seule.
 // Compatible C# 5 / .NET Framework 4 (compilable avec le csc.exe intégré à Windows).
@@ -52,8 +52,9 @@ static class Program
 
         try
         {
-            // Programme : extrait dans le dossier temporaire du PC (rien à installer, rien à copier à côté de l'exe).
-            string dir = Path.Combine(Path.GetTempPath(), "PCInspecteur");
+            // Programme : extrait dans %LOCALAPPDATA%\PCInspecteur (rien à copier à côté de l'exe).
+            string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCInspecteur");
+            string dir = local;
             Directory.CreateDirectory(dir);
             string script = Path.Combine(dir, "PCInspecteur.ps1");
             Extract("PCInspecteur.ps1", script, true);
@@ -61,7 +62,6 @@ static class Program
 
             // Données (prix saisis, configurations) : à côté de l'exe (clé USB) si on peut y écrire,
             // sinon dans %LOCALAPPDATA%\PCInspecteur.
-            string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCInspecteur");
             string data = PortableDataDir(Path.GetDirectoryName(exePath), local) ?? local;
             Directory.CreateDirectory(data);
             Extract("composants.json", Path.Combine(data, "composants.json"), false);
@@ -80,7 +80,17 @@ static class Program
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
             psi.WorkingDirectory = dir;
-            Process.Start(psi);
+            string log = Path.Combine(local, "erreur-demarrage.log");
+            try { File.Delete(log); } catch (Exception) { }
+            Process p = Process.Start(psi);
+            // Si PowerShell s'arrête tout de suite en erreur, on le dit au lieu de ne rien afficher.
+            if (p != null && p.WaitForExit(20000) && p.ExitCode != 0 && p.ExitCode != 2)   // 2 : le script a déjà affiché l'erreur
+            {
+                MessageBoxW(IntPtr.Zero, "PC Inspecteur s'est arrêté au démarrage (code " + p.ExitCode + ").\n\n" +
+                    "Causes possibles : antivirus qui bloque PowerShell, ou PowerShell désactivé sur ce PC.\n\n" +
+                    "Essai manuel : clic droit sur " + script + " puis « Exécuter avec PowerShell ».", AppName, 0x10);
+                return 1;
+            }
             return 0;
         }
         catch (Exception ex)
