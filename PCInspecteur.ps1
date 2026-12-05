@@ -912,13 +912,18 @@ function Test-Build {
     function Add-Check($sev, $txt) { [void]$L.Add([pscustomobject]@{ Icone = $SevIcon[$sev]; Gravite = $sev; Texte = $txt }) }
     $cpu = $B.cpu; $mb = $B.mb; $ram = $B.ram; $gpu = $B.gpu; $ssd = $B.ssd; $psu = $B.psu; $case = $B.case; $cool = $B.cooler
     if (-not $gpu) { $gpu = $NoGpu }
-    if (-not ($cpu -and $mb -and $ram -and $ssd -and $psu -and $case -and $cool)) { Add-Check 'Critique' 'Configuration incomplète : choisir tous les composants.'; return @($L) }
+    $names = @{ cpu = 'processeur'; mb = 'carte mère'; ram = 'mémoire'; ssd = 'stockage'; psu = 'alimentation'; case = 'boîtier'; cooler = 'refroidissement' }
+    $missing = @($names.Keys | Where-Object { -not $B[$_] } | ForEach-Object { $names[$_] })
+    if ($missing.Count) { Add-Check 'Critique' "Configuration incomplète : choisir $($missing -join ', ')."; return @($L) }
 
     # Processeur / carte mère
     if ($cpu.socket -eq $mb.socket) { Add-Check 'OK' "Socket $($cpu.socket) : processeur et carte mère compatibles." }
     else { Add-Check 'Critique' "Socket incompatible : le processeur est en $($cpu.socket), la carte mère en $($mb.socket). Choisir une carte mère $($cpu.socket)." }
     if (@($cpu.needsBios) -contains $mb.chipset) {
         Add-Check 'Avertissement' "Chipset $($mb.chipset) : une mise à jour du BIOS peut être nécessaire pour reconnaître le $($cpu.name). Préférer une carte avec « BIOS Flashback » ou demander au vendeur si le BIOS est à jour."
+    }
+    if (([int]$cpu.tdp -ge 105 -or [int]$cpu.power -ge 200) -and [int]$mb.tier -lt 2) {
+        Add-Check 'Avertissement' "Carte mère d'entrée de gamme pour un processeur aussi puissant : étage d'alimentation (VRM) limité, risque de chauffe et de baisse de fréquence. Préférer une carte de milieu de gamme."
     }
 
     # Mémoire
@@ -935,10 +940,12 @@ function Test-Build {
         if ($cpu.igpu) { Add-Check 'Info' 'Pas de carte graphique : l''affichage utilise la puce intégrée au processeur (brancher l''écran sur la carte mère). Suffisant pour bureautique et vidéo, pas pour les jeux récents.' }
         else { Add-Check 'Critique' "Le $($cpu.name) n'a pas de puce graphique intégrée (modèle « F » ou sans iGPU) : une carte graphique est obligatoire." }
     } else {
-        if ([int]$gpu.length -le [int]$case.maxGpu) { Add-Check 'OK' "Carte graphique ($($gpu.length) mm) compatible avec le boîtier (max $($case.maxGpu) mm)." }
-        else { Add-Check 'Critique' "Carte graphique trop longue : $($gpu.length) mm pour $($case.maxGpu) mm maximum dans le boîtier." }
+        $margin = [int]$case.maxGpu - [int]$gpu.length
+        if ($margin -lt 0) { Add-Check 'Critique' "Carte graphique trop longue : $($gpu.length) mm pour $($case.maxGpu) mm maximum dans le boîtier." }
+        elseif ($margin -lt 30) { Add-Check 'Avertissement' "Carte graphique ($($gpu.length) mm) juste pour le boîtier (max $($case.maxGpu) mm) : la longueur varie selon la marque, vérifier la fiche du modèle exact." }
+        else { Add-Check 'OK' "Carte graphique (~$($gpu.length) mm) compatible avec le boîtier (max $($case.maxGpu) mm)." }
         if ([double]$gpu.score -gt [double]$cpu.game * 1.4) { Add-Check 'Avertissement' 'Le processeur risque de limiter cette carte graphique (goulot d''étranglement) : choisir un processeur plus performant en jeu.' }
-        if ([int]$gpu.power -ge 250) { Add-Check 'Info' 'Carte graphique gourmande : utiliser des câbles PCIe séparés (ou le câble 12V-2x6 natif) et bien les enfoncer.' }
+        if ([int]$gpu.power -ge 250 -and -not $psu.atx3) { Add-Check 'Avertissement' 'Carte graphique gourmande : une alimentation ATX 3.x avec câble 12V-2x6 natif est recommandée.' }
     }
 
     # Boîtier
@@ -958,16 +965,23 @@ function Test-Build {
         if ([int]$cool.tdpMax -ge [int]$cpu.tdp) { Add-Check 'OK' "Capacité de refroidissement suffisante ($($cool.tdpMax) W pour $($cpu.tdp) W)." }
         else { Add-Check 'Avertissement' "Refroidissement sous-dimensionné : $($cool.tdpMax) W pour un processeur de $($cpu.tdp) W (bruit, baisse de fréquence)." }
         if ([int]$cool.height -gt 0 -and [int]$cool.height -gt [int]$case.maxCooler) { Add-Check 'Critique' "Ventirad trop haut : $($cool.height) mm pour $($case.maxCooler) mm maximum dans le boîtier." }
-        if ([int]$cool.height -eq 0) { Add-Check 'Info' 'Watercooling AIO : vérifier que le boîtier accepte un radiateur de cette taille (façade ou dessus).' }
+        if ([int]$cool.rad -gt 0) {
+            if ([int]$case.rad -ge [int]$cool.rad) { Add-Check 'OK' "Radiateur $($cool.rad) mm compatible avec le boîtier (jusqu'à $($case.rad) mm)." }
+            else { Add-Check 'Critique' "Radiateur de $($cool.rad) mm trop grand : le boîtier accepte au maximum $(if ([int]$case.rad -gt 0) { "$($case.rad) mm" } else { 'aucun watercooling AIO' })." }
+        }
     }
 
     # Stockage
-    if ($ssd.interface -eq 'NVMe') {
+    if ($ssd.hdd) { Add-Check 'Avertissement' 'Disque dur mécanique comme disque principal : Windows sera lent. Prendre un SSD pour le système (le disque dur en complément pour les fichiers).' }
+    elseif ($ssd.interface -eq 'NVMe') {
         if ([int]$mb.m2 -ge 1) { Add-Check 'OK' "SSD NVMe : la carte mère a $($mb.m2) emplacement(s) M.2." }
         else { Add-Check 'Critique' 'La carte mère n''a pas d''emplacement M.2 pour le SSD NVMe.' }
     } else { Add-Check 'OK' 'SSD SATA : prévoir un câble SATA (fourni avec la carte mère).' }
 
     # Alimentation
+    if (@($case.psu) -contains $psu.format) { Add-Check 'OK' "Alimentation au format $($psu.format) acceptée par le boîtier." }
+    elseif ($psu.format -eq 'SFX') { Add-Check 'Info' 'Alimentation SFX dans un boîtier ATX : prévoir un adaptateur SFX vers ATX (souvent fourni).' }
+    else { Add-Check 'Critique' "Le boîtier n'accepte qu'une alimentation $(@($case.psu) -join ' ou ') : l'alimentation ATX choisie ne rentre pas." }
     $pw = Get-BuildPower $cpu $gpu
     if ([int]$psu.watts -ge $pw.Recommended) { Add-Check 'OK' "Alimentation $($psu.watts) W suffisante (consommation max estimée $($pw.Need) W, conseillé $($pw.Recommended) W)." }
     elseif ([int]$psu.watts -ge [int]($pw.Need * 1.1)) { Add-Check 'Avertissement' "Alimentation $($psu.watts) W un peu juste (conseillé : $($pw.Recommended) W pour $($pw.Need) W estimés)." }
@@ -981,47 +995,58 @@ function Test-Build {
     @($L | Sort-Object { $SevOrder[$_.Gravite] })
 }
 
+function Select-Cheapest {
+    param($List, [scriptblock]$Filter)
+    $cheapest = $null
+    foreach ($it in $List) {
+        if (& $Filter $it) { if (-not $cheapest -or [double]$it.price -lt [double]$cheapest.price) { $cheapest = $it } }
+    }
+    $cheapest
+}
+
 function New-Builds {
     param([int]$Budget, [string]$Usage, [string]$Platform, [string]$Format, [bool]$Wifi)
     $db = $script:Db
     $prof = Get-UsageProfile $Usage $Budget
     $ssdCap = if ($Budget -lt 600) { 500 } elseif ($Budget -lt 1800) { 1000 } elseif ($Budget -lt 3000) { 2000 } else { 4000 }
+    $ssdTier = if ($Budget -lt 1000) { 1 } elseif ($Budget -lt 2500) { 2 } else { 3 }
     $all = New-Object System.Collections.ArrayList
     $minTotal = [double]::MaxValue
 
     foreach ($cpu in $db.cpus) {
         if ($Platform -ne 'Auto' -and $cpu.brand -ne $Platform) { continue }
-        $mb = $db.motherboards | Where-Object {
-            $_.socket -eq $cpu.socket -and (@($cpu.ramTypes) -contains $_.ramType) -and
-            ($Format -eq 'Auto' -or $_.formFactor -eq $Format) -and (-not $Wifi -or $_.wifi) -and (@($cpu.needsBios) -notcontains $_.chipset)
-        } | Sort-Object price | Select-Object -First 1
-        if (-not $mb) {
-            $mb = $db.motherboards | Where-Object { $_.socket -eq $cpu.socket -and (@($cpu.ramTypes) -contains $_.ramType) -and
-                ($Format -eq 'Auto' -or $_.formFactor -eq $Format) -and (-not $Wifi -or $_.wifi) } | Sort-Object price | Select-Object -First 1
-        }
+        $minTier = if ([int]$cpu.tdp -ge 105 -or [int]$cpu.power -ge 200) { 2 } else { 1 }
+        $mbOk = { param($m) $m.socket -eq $cpu.socket -and (@($cpu.ramTypes) -contains $m.ramType) -and
+                  ($Format -eq 'Auto' -or $m.formFactor -eq $Format) -and (-not $Wifi -or $m.wifi) -and [int]$m.tier -ge $minTier }
+        $mb = Select-Cheapest $db.motherboards { param($m) (& $mbOk $m) -and (@($cpu.needsBios) -notcontains $m.chipset) }
+        if (-not $mb) { $mb = Select-Cheapest $db.motherboards $mbOk }
         if (-not $mb) { continue }
-        $ram = $db.ram | Where-Object { $_.type -eq $mb.ramType -and [int]$_.capacity -ge $prof.ram -and [int]$_.capacity -le [int]$mb.maxRam } | Sort-Object price | Select-Object -First 1
+        $ram = Select-Cheapest $db.ram { param($r) $r.type -eq $mb.ramType -and [int]$r.capacity -ge $prof.ram -and [int]$r.capacity -le [int]$mb.maxRam -and [int]$r.modules -le [int]$mb.ramSlots }
         if (-not $ram) { continue }
-        $ssd = $db.storage | Where-Object { [int]$_.capacity -eq $ssdCap -and ($_.interface -eq 'NVMe' -or [int]$mb.m2 -eq 0) } | Sort-Object price | Select-Object -First 1
-        if (-not $ssd) { $ssd = $db.storage | Sort-Object price | Select-Object -First 1 }
-
-        if ($cpu.cooler -and [int]$cpu.tdp -le 65) { $cool = $StockCooler }
-        else { $cool = $db.coolers | Where-Object { (@($_.sockets) -contains $cpu.socket) -and [int]$_.tdpMax -ge [int]$cpu.tdp -and [int]$_.height -gt 0 } | Sort-Object price | Select-Object -First 1 }
-        if (-not $cool) { continue }
+        $ssd = Select-Cheapest $db.storage { param($s) -not $s.hdd -and [int]$s.capacity -eq $ssdCap -and [int]$s.tier -ge $ssdTier -and ($s.interface -eq 'NVMe' -or [int]$mb.m2 -eq 0) }
+        if (-not $ssd) { $ssd = Select-Cheapest $db.storage { param($s) -not $s.hdd -and [int]$s.capacity -eq $ssdCap } }
+        if (-not $ssd) { continue }
+        if ($cpu.cooler -and [int]$cpu.tdp -le 65) { $coolBase = $StockCooler }
+        else { $coolBase = Select-Cheapest $db.coolers { param($k) (@($k.sockets) -contains $cpu.socket) -and [int]$k.tdpMax -ge [int]$cpu.tdp -and [int]$k.height -gt 0 } }
+        if (-not $coolBase) { continue }
 
         $gpuOptions = @($db.gpus)
         if ($cpu.igpu -and -not $prof.needGpu) { $gpuOptions = @($NoGpu) + $gpuOptions }
         foreach ($gpu in $gpuOptions) {
+            $cool = $coolBase
             $coolH = if ($cool.id -eq 'stock') { 60 } else { [int]$cool.height }
-            $case = $db.cases | Where-Object { (@($_.formFactors) -contains $mb.formFactor) -and [int]$_.maxGpu -ge [int]$gpu.length -and [int]$_.maxCooler -ge $coolH } | Sort-Object price | Select-Object -First 1
+            $case = Select-Cheapest $db.cases { param($c) (@($c.formFactors) -contains $mb.formFactor) -and [int]$c.maxGpu -ge ([int]$gpu.length + 10) -and [int]$c.maxCooler -ge $coolH }
             if (-not $case -and $mb.formFactor -eq 'ITX') {
-                # Boîtier ITX : ventirad low-profile
-                $lp = $db.coolers | Where-Object { (@($_.sockets) -contains $cpu.socket) -and [int]$_.height -gt 0 -and [int]$_.height -le 70 -and [int]$_.tdpMax -ge [int]$cpu.tdp } | Sort-Object price | Select-Object -First 1
-                if ($lp) { $cool = $lp; $case = $db.cases | Where-Object { (@($_.formFactors) -contains 'ITX') -and [int]$_.maxGpu -ge [int]$gpu.length -and [int]$_.maxCooler -ge [int]$lp.height } | Sort-Object price | Select-Object -First 1 }
+                $lp = Select-Cheapest $db.coolers { param($k) (@($k.sockets) -contains $cpu.socket) -and [int]$k.height -gt 0 -and [int]$k.height -le 77 -and [int]$k.tdpMax -ge [int]$cpu.tdp }
+                if ($lp) {
+                    $cool = $lp
+                    $case = Select-Cheapest $db.cases { param($c) (@($c.formFactors) -contains 'ITX') -and [int]$c.maxGpu -ge ([int]$gpu.length + 10) -and [int]$c.maxCooler -ge [int]$lp.height }
+                }
             }
             if (-not $case) { continue }
             $pw = Get-BuildPower $cpu $gpu
-            $psu = $db.psus | Where-Object { [int]$_.watts -ge $pw.Recommended } | Sort-Object price | Select-Object -First 1
+            $needAtx3 = [int]$gpu.power -ge 250
+            $psu = Select-Cheapest $db.psus { param($p) [int]$p.watts -ge $pw.Recommended -and (@($case.psu) -contains $p.format) -and (-not $needAtx3 -or $p.atx3) }
             if (-not $psu) { continue }
             $b = @{ cpu = $cpu; mb = $mb; ram = $ram; gpu = $gpu; ssd = $ssd; psu = $psu; case = $case; cooler = $cool }
             $b.total = Get-BuildTotal $b
@@ -1050,13 +1075,13 @@ function New-Builds {
         $b = $p.Clone()
         foreach ($i in 1..3) {
             $left = $Budget - $b.total
-            $up = $db.storage | Where-Object { $_.interface -eq $b.ssd.interface -and [int]$_.capacity -gt [int]$b.ssd.capacity -and ([double]$_.price - [double]$b.ssd.price) -le $left } | Sort-Object { [int]$_.capacity } | Select-Object -First 1
+            $up = $db.storage | Where-Object { -not $_.hdd -and $_.interface -eq $b.ssd.interface -and [int]$_.capacity -gt [int]$b.ssd.capacity -and [int]$_.tier -ge [int]$b.ssd.tier -and ([double]$_.price - [double]$b.ssd.price) -le $left } | Sort-Object { [int]$_.capacity }, { [double]$_.price } | Select-Object -First 1
             if (-not $up) { break }
             $b.ssd = $up; $b.total = Get-BuildTotal $b
         }
         if ($Usage -in 'Creation', 'Polyvalent', 'Gaming') {
             $left = $Budget - $b.total
-            $upR = $db.ram | Where-Object { $_.type -eq $b.ram.type -and [int]$_.capacity -gt [int]$b.ram.capacity -and [int]$_.capacity -le [int]$b.mb.maxRam -and ([double]$_.price - [double]$b.ram.price) -le $left } | Sort-Object { [int]$_.capacity } | Select-Object -First 1
+            $upR = $db.ram | Where-Object { $_.type -eq $b.ram.type -and [int]$_.capacity -gt [int]$b.ram.capacity -and [int]$_.capacity -le [int]$b.mb.maxRam -and [int]$_.modules -le [int]$b.mb.ramSlots -and ([double]$_.price - [double]$b.ram.price) -le $left } | Sort-Object { [int]$_.capacity }, { [double]$_.price } | Select-Object -First 1
             if ($upR -and ($Usage -ne 'Gaming' -or [int]$b.ram.capacity -lt 32)) { $b.ram = $upR; $b.total = Get-BuildTotal $b }
         }
         $b
@@ -1200,37 +1225,74 @@ function New-Builds {
             <Button x:Name="BtnGenerate" Content="Générer les configurations"/>
           </WrapPanel>
           <Grid Grid.Row="1">
-            <Grid.ColumnDefinitions><ColumnDefinition Width="1.15*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <Grid.ColumnDefinitions><ColumnDefinition Width="1.6*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
             <Border Grid.Column="0" Style="{StaticResource Card}">
               <ScrollViewer VerticalScrollBarVisibility="Auto">
                 <StackPanel>
+                  <DockPanel Margin="0,0,0,4">
+                    <TextBlock Text="Mes configurations :" Style="{StaticResource Label}" Margin="0,4,4,4"/>
+                    <Button x:Name="BtnCfgDelete" DockPanel.Dock="Right" Content="Supprimer" Background="#B91C1C" Padding="9,3"/>
+                    <Button x:Name="BtnCfgLoad" DockPanel.Dock="Right" Content="Ouvrir" Padding="9,3"/>
+                    <ComboBox x:Name="CmbSaved" DisplayMemberPath="Label"/>
+                  </DockPanel>
                   <DockPanel>
                     <TextBlock Text="Proposition :" Style="{StaticResource Label}" Margin="0,4,4,4"/>
                     <ComboBox x:Name="CmbProposal"/>
                   </DockPanel>
                   <TextBlock Text="Composants (modifiables, la compatibilité est revérifiée à chaque changement) :" Margin="0,10,0,4" Foreground="#475569" TextWrapping="Wrap"/>
+                  <CheckBox x:Name="ChkCompatOnly" IsChecked="True" Margin="0,8,0,4" Content="Ne proposer que les pièces compatibles avec celles déjà choisies"/>
                   <Grid>
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="120"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="115"/><ColumnDefinition Width="*"/><ColumnDefinition Width="72"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                     <Grid.RowDefinitions>
-                      <RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/>
+                      <RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/>
                     </Grid.RowDefinitions>
-                    <TextBlock Grid.Row="0" Text="Processeur" Style="{StaticResource Label}"/>     <ComboBox Grid.Row="0" Grid.Column="1" x:Name="CmbCpu" DisplayMemberPath="Label"/>
-                    <TextBlock Grid.Row="1" Text="Carte mère" Style="{StaticResource Label}"/>     <ComboBox Grid.Row="1" Grid.Column="1" x:Name="CmbMb" DisplayMemberPath="Label"/>
-                    <TextBlock Grid.Row="2" Text="Mémoire" Style="{StaticResource Label}"/>        <ComboBox Grid.Row="2" Grid.Column="1" x:Name="CmbRam" DisplayMemberPath="Label"/>
-                    <TextBlock Grid.Row="3" Text="Carte graphique" Style="{StaticResource Label}"/><ComboBox Grid.Row="3" Grid.Column="1" x:Name="CmbGpu" DisplayMemberPath="Label"/>
-                    <TextBlock Grid.Row="4" Text="Stockage" Style="{StaticResource Label}"/>       <ComboBox Grid.Row="4" Grid.Column="1" x:Name="CmbSsd" DisplayMemberPath="Label"/>
-                    <TextBlock Grid.Row="5" Text="Alimentation" Style="{StaticResource Label}"/>   <ComboBox Grid.Row="5" Grid.Column="1" x:Name="CmbPsu" DisplayMemberPath="Label"/>
-                    <TextBlock Grid.Row="6" Text="Boîtier" Style="{StaticResource Label}"/>        <ComboBox Grid.Row="6" Grid.Column="1" x:Name="CmbCase" DisplayMemberPath="Label"/>
-                    <TextBlock Grid.Row="7" Text="Refroidissement" Style="{StaticResource Label}"/><ComboBox Grid.Row="7" Grid.Column="1" x:Name="CmbCooler" DisplayMemberPath="Label"/>
+                    <TextBlock Grid.Row="0" Grid.Column="2" Text="Prix (€)" Foreground="#475569" Margin="6,0,0,0"/>
+                    <TextBlock Grid.Row="0" Grid.Column="3" Text="Prix du jour" Foreground="#475569" Margin="6,0,0,0"/>
+                    <TextBlock Grid.Row="1" Text="Processeur" Style="{StaticResource Label}"/>
+                    <ComboBox Grid.Row="1" Grid.Column="1" x:Name="CmbCpu" DisplayMemberPath="Label"/>
+                    <TextBox Grid.Row="1" Grid.Column="2" x:Name="TxtP_cpu" HorizontalContentAlignment="Right" ToolTip="Prix relevé en euros (modifiable)"/>
+                    <Button Grid.Row="1" Grid.Column="3" x:Name="BtnQ_cpu" Content="Idealo" Padding="9,3" Background="#EA580C" ToolTip="Voir le prix du jour sur Idealo"/>
+                    <TextBlock Grid.Row="2" Text="Carte mère" Style="{StaticResource Label}"/>
+                    <ComboBox Grid.Row="2" Grid.Column="1" x:Name="CmbMb" DisplayMemberPath="Label"/>
+                    <TextBox Grid.Row="2" Grid.Column="2" x:Name="TxtP_mb" HorizontalContentAlignment="Right" ToolTip="Prix relevé en euros (modifiable)"/>
+                    <Button Grid.Row="2" Grid.Column="3" x:Name="BtnQ_mb" Content="Idealo" Padding="9,3" Background="#EA580C" ToolTip="Voir le prix du jour sur Idealo"/>
+                    <TextBlock Grid.Row="3" Text="Mémoire" Style="{StaticResource Label}"/>
+                    <ComboBox Grid.Row="3" Grid.Column="1" x:Name="CmbRam" DisplayMemberPath="Label"/>
+                    <TextBox Grid.Row="3" Grid.Column="2" x:Name="TxtP_ram" HorizontalContentAlignment="Right" ToolTip="Prix relevé en euros (modifiable)"/>
+                    <Button Grid.Row="3" Grid.Column="3" x:Name="BtnQ_ram" Content="Idealo" Padding="9,3" Background="#EA580C" ToolTip="Voir le prix du jour sur Idealo"/>
+                    <TextBlock Grid.Row="4" Text="Carte graphique" Style="{StaticResource Label}"/>
+                    <ComboBox Grid.Row="4" Grid.Column="1" x:Name="CmbGpu" DisplayMemberPath="Label"/>
+                    <TextBox Grid.Row="4" Grid.Column="2" x:Name="TxtP_gpu" HorizontalContentAlignment="Right" ToolTip="Prix relevé en euros (modifiable)"/>
+                    <Button Grid.Row="4" Grid.Column="3" x:Name="BtnQ_gpu" Content="Idealo" Padding="9,3" Background="#EA580C" ToolTip="Voir le prix du jour sur Idealo"/>
+                    <TextBlock Grid.Row="5" Text="Stockage" Style="{StaticResource Label}"/>
+                    <ComboBox Grid.Row="5" Grid.Column="1" x:Name="CmbSsd" DisplayMemberPath="Label"/>
+                    <TextBox Grid.Row="5" Grid.Column="2" x:Name="TxtP_ssd" HorizontalContentAlignment="Right" ToolTip="Prix relevé en euros (modifiable)"/>
+                    <Button Grid.Row="5" Grid.Column="3" x:Name="BtnQ_ssd" Content="Idealo" Padding="9,3" Background="#EA580C" ToolTip="Voir le prix du jour sur Idealo"/>
+                    <TextBlock Grid.Row="6" Text="Alimentation" Style="{StaticResource Label}"/>
+                    <ComboBox Grid.Row="6" Grid.Column="1" x:Name="CmbPsu" DisplayMemberPath="Label"/>
+                    <TextBox Grid.Row="6" Grid.Column="2" x:Name="TxtP_psu" HorizontalContentAlignment="Right" ToolTip="Prix relevé en euros (modifiable)"/>
+                    <Button Grid.Row="6" Grid.Column="3" x:Name="BtnQ_psu" Content="Idealo" Padding="9,3" Background="#EA580C" ToolTip="Voir le prix du jour sur Idealo"/>
+                    <TextBlock Grid.Row="7" Text="Boîtier" Style="{StaticResource Label}"/>
+                    <ComboBox Grid.Row="7" Grid.Column="1" x:Name="CmbCase" DisplayMemberPath="Label"/>
+                    <TextBox Grid.Row="7" Grid.Column="2" x:Name="TxtP_case" HorizontalContentAlignment="Right" ToolTip="Prix relevé en euros (modifiable)"/>
+                    <Button Grid.Row="7" Grid.Column="3" x:Name="BtnQ_case" Content="Idealo" Padding="9,3" Background="#EA580C" ToolTip="Voir le prix du jour sur Idealo"/>
+                    <TextBlock Grid.Row="8" Text="Refroidissement" Style="{StaticResource Label}"/>
+                    <ComboBox Grid.Row="8" Grid.Column="1" x:Name="CmbCooler" DisplayMemberPath="Label"/>
+                    <TextBox Grid.Row="8" Grid.Column="2" x:Name="TxtP_cooler" HorizontalContentAlignment="Right" ToolTip="Prix relevé en euros (modifiable)"/>
+                    <Button Grid.Row="8" Grid.Column="3" x:Name="BtnQ_cooler" Content="Idealo" Padding="9,3" Background="#EA580C" ToolTip="Voir le prix du jour sur Idealo"/>
                   </Grid>
                   <TextBlock x:Name="TxtTotal" FontSize="20" FontWeight="SemiBold" Margin="0,12,0,2"/>
                   <TextBlock x:Name="TxtBuildInfo" Foreground="#475569" TextWrapping="Wrap"/>
-                  <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                  <WrapPanel Margin="0,8,0,0">
+                    <Button x:Name="BtnIdealoAll" Content="Prix du jour de toute la config (Idealo)" Background="#EA580C"/>
+                    <Button x:Name="BtnSavePrices" Content="Enregistrer les prix saisis" Background="#16A34A"/>
+                    <Button x:Name="BtnCfgSave" Content="Enregistrer cette config" Background="#2563EB"/>
+                    <Button x:Name="BtnCfgExport" Content="Exporter la config (HTML)" Background="#0F766E"/>
                     <Button x:Name="BtnCopyBuild" Content="Copier la liste" Background="#0F766E"/>
-                    <Button x:Name="BtnOpenDb" Content="Modifier les prix (composants.json)" Background="#64748B"/>
-                  </StackPanel>
+                    <Button x:Name="BtnOpenDb" Content="Ouvrir le catalogue" Background="#64748B"/>
+                  </WrapPanel>
                   <TextBlock Margin="0,8,0,0" Foreground="#64748B" TextWrapping="Wrap"
-                     Text="Prix indicatifs (à vérifier chez les revendeurs). Les performances sont des indices relatifs (100 = haut de gamme jeu), pas des mesures."/>
+                     Text="Prix du jour : cliquer sur « Idealo », puis taper le prix trouvé dans la case Prix (€). Le total et le budget se recalculent ; « Enregistrer les prix saisis » les garde pour la prochaine fois et pour la génération automatique. Les performances sont des indices relatifs (100 = haut de gamme jeu)."/>
                 </StackPanel>
               </ScrollViewer>
             </Border>
@@ -1558,15 +1620,105 @@ foreach ($r in $Repairs) {
 # ---------------------------------------------------------------- Configurateur : remplissage
 $script:Suppress = $false
 $script:Proposals = @()
+$script:DbDirty = $false
+# Ordre de traitement : chaque pièce est filtrée selon celles qui la précèdent.
 $PartDefs = [ordered]@{
-    cpu    = @{ Combo = 'CmbCpu';    Fmt = { param($x) "$($x.name)  ·  $($x.socket)  ·  $($x.price) €" } }
-    mb     = @{ Combo = 'CmbMb';     Fmt = { param($x) "$($x.name)  ·  $($x.socket) $($x.ramType) $($x.formFactor)$(if ($x.wifi) { ' Wi-Fi' })  ·  $($x.price) €" } }
-    ram    = @{ Combo = 'CmbRam';    Fmt = { param($x) "$($x.name)  ·  $($x.price) €" } }
-    gpu    = @{ Combo = 'CmbGpu';    Fmt = { param($x) if ($x.id -eq 'none') { $x.name } else { "$($x.name)  ·  $($x.length) mm  ·  $($x.price) €" } } }
-    ssd    = @{ Combo = 'CmbSsd';    Fmt = { param($x) "$($x.name)  ·  $($x.price) €" } }
-    psu    = @{ Combo = 'CmbPsu';    Fmt = { param($x) "$($x.name)  ·  $($x.price) €" } }
-    case   = @{ Combo = 'CmbCase';   Fmt = { param($x) "$($x.name)  ·  GPU max $($x.maxGpu) mm  ·  $($x.price) €" } }
-    cooler = @{ Combo = 'CmbCooler'; Fmt = { param($x) if ($x.id -eq 'stock') { $x.name } else { "$($x.name)  ·  $($x.tdpMax) W  ·  $($x.price) €" } } }
+    cpu    = @{ Combo = 'CmbCpu';    Price = 'TxtP_cpu';    Btn = 'BtnQ_cpu';    Fmt = { param($x) "$($x.name)  ·  $($x.socket)  ·  $($x.price) €" } }
+    mb     = @{ Combo = 'CmbMb';     Price = 'TxtP_mb';     Btn = 'BtnQ_mb';     Fmt = { param($x) "$($x.name)  ·  $($x.socket) $($x.ramType) $($x.formFactor)$(if ($x.wifi) { ' Wi-Fi' })  ·  $($x.price) €" } }
+    ram    = @{ Combo = 'CmbRam';    Price = 'TxtP_ram';    Btn = 'BtnQ_ram';    Fmt = { param($x) "$($x.name)  ·  $($x.price) €" } }
+    cooler = @{ Combo = 'CmbCooler'; Price = 'TxtP_cooler'; Btn = 'BtnQ_cooler'; Fmt = { param($x) if ($x.id -eq 'stock') { $x.name } else { "$($x.name)  ·  $($x.tdpMax) W  ·  $($x.price) €" } } }
+    gpu    = @{ Combo = 'CmbGpu';    Price = 'TxtP_gpu';    Btn = 'BtnQ_gpu';    Fmt = { param($x) if ($x.id -eq 'none') { $x.name } else { "$($x.name)  ·  ~$($x.length) mm  ·  $($x.price) €" } } }
+    ssd    = @{ Combo = 'CmbSsd';    Price = 'TxtP_ssd';    Btn = 'BtnQ_ssd';    Fmt = { param($x) "$($x.name)  ·  $($x.price) €" } }
+    case   = @{ Combo = 'CmbCase';   Price = 'TxtP_case';   Btn = 'BtnQ_case';   Fmt = { param($x) "$($x.name)  ·  GPU max $($x.maxGpu) mm  ·  $($x.price) €" } }
+    psu    = @{ Combo = 'CmbPsu';    Price = 'TxtP_psu';    Btn = 'BtnQ_psu';    Fmt = { param($x) "$($x.name)  ·  $($x.price) €" } }
+}
+$PartFilters = @{
+    mb     = { param($x, $b) -not $b.cpu -or ($x.socket -eq $b.cpu.socket -and (@($b.cpu.ramTypes) -contains $x.ramType)) }
+    ram    = { param($x, $b) -not $b.mb -or ($x.type -eq $b.mb.ramType -and [int]$x.modules -le [int]$b.mb.ramSlots -and [int]$x.capacity -le [int]$b.mb.maxRam) }
+    cooler = { param($x, $b) if ($x.id -eq 'stock') { -not $b.cpu -or [bool]$b.cpu.cooler } else { -not $b.cpu -or (@($x.sockets) -contains $b.cpu.socket) } }
+    gpu    = { param($x, $b) $x.id -ne 'none' -or -not $b.cpu -or [bool]$b.cpu.igpu }
+    case   = { param($x, $b) (-not $b.mb -or (@($x.formFactors) -contains $b.mb.formFactor)) -and (-not $b.gpu -or [int]$x.maxGpu -ge [int]$b.gpu.length) -and
+                             (-not $b.cooler -or $b.cooler.id -eq 'stock' -or [int]$x.maxCooler -ge [int]$b.cooler.height) -and (-not $b.cooler -or [int]$b.cooler.rad -eq 0 -or [int]$x.rad -ge [int]$b.cooler.rad) }
+    psu    = { param($x, $b) -not $b.case -or (@($b.case.psu) -contains $x.format) }
+}
+
+function Get-SourceList {
+    param([string]$K)
+    switch ($K) {
+        'cpu'    { @($script:Db.cpus) }
+        'mb'     { @($script:Db.motherboards) }
+        'ram'    { @($script:Db.ram) }
+        'gpu'    { @($NoGpu) + @($script:Db.gpus) }
+        'ssd'    { @($script:Db.storage) }
+        'psu'    { @($script:Db.psus) }
+        'case'   { @($script:Db.cases) }
+        'cooler' { @($StockCooler) + @($script:Db.coolers) }
+    }
+}
+
+function Get-CurrentBuild {
+    $b = @{}
+    foreach ($k in $PartDefs.Keys) {
+        $s = $Ui[$PartDefs[$k].Combo].SelectedItem
+        $b[$k] = if ($s) { $s.Item } else { $null }
+    }
+    $b
+}
+
+# Remplit les listes (filtrées si « pièces compatibles » est coché), sélectionne $Target ou la config en cours.
+function Update-ComboLists {
+    param($Target, [string]$Skip)
+    $b = if ($Target) { $Target.Clone() } else { Get-CurrentBuild }
+    $only = [bool]$Ui.ChkCompatOnly.IsChecked
+    $script:Suppress = $true
+    try {
+        foreach ($k in $PartDefs.Keys) {
+            $def = $PartDefs[$k]
+            $combo = $Ui[$def.Combo]
+            if ($k -ne $Skip) {
+                $f = $PartFilters[$k]
+                $items = foreach ($x in (Get-SourceList $k)) {
+                    if ($only -and $f -and -not (& $f $x $b)) { continue }
+                    [pscustomobject]@{ Label = (& $def.Fmt $x); Item = $x }
+                }
+                $items = @($items)
+                $combo.ItemsSource = $items
+                $sel = $null
+                if ($b[$k]) { foreach ($it in $items) { if ($it.Item.id -eq $b[$k].id) { $sel = $it; break } } }
+                $combo.SelectedItem = $sel
+            }
+            $b[$k] = if ($combo.SelectedItem) { $combo.SelectedItem.Item } else { $null }
+            $editable = [bool]($b[$k] -and $b[$k].id -notin 'stock', 'none')
+            $Ui[$def.Price].Text = if ($editable) { "$($b[$k].price)" } else { '' }
+            $Ui[$def.Price].IsEnabled = $editable
+            $Ui[$def.Btn].IsEnabled = $editable
+        }
+    } finally { $script:Suppress = $false }
+    Update-BuildView
+}
+
+function Set-BuildInCombos { param($B) Update-ComboLists -Target $B }
+
+function Open-PriceSearch {
+    param($Item)
+    if (-not $Item -or $Item.id -in 'stock', 'none') { return }
+    $q = if ($Item.q) { $Item.q } else { $Item.name }
+    $tpl = if ($script:Db.priceSearchUrl) { [string]$script:Db.priceSearchUrl } else { 'https://www.idealo.fr/prechcat.html?q={q}' }
+    Start-Process ($tpl.Replace('{q}', [uri]::EscapeDataString($q)))
+}
+
+function Save-Db {
+    try {
+        $json = $script:Db | ConvertTo-Json -Depth 8
+        [IO.File]::WriteAllText($DbPath, $json, (New-Object System.Text.UTF8Encoding $false))
+        $script:DbDirty = $false
+        Update-ComboLists
+        Set-Status "Prix enregistrés dans $DbPath"
+        return $true
+    } catch {
+        [void][System.Windows.MessageBox]::Show("Impossible d'enregistrer les prix : $($_.Exception.Message)", $AppName)
+        return $false
+    }
 }
 
 function Initialize-Builder {
@@ -1580,40 +1732,43 @@ function Initialize-Builder {
         $Ui.BtnGenerate.IsEnabled = $false
         return
     }
-    $src = @{
-        cpu = @($script:Db.cpus); mb = @($script:Db.motherboards); ram = @($script:Db.ram)
-        gpu = @($NoGpu) + @($script:Db.gpus); ssd = @($script:Db.storage); psu = @($script:Db.psus)
-        case = @($script:Db.cases); cooler = @($StockCooler) + @($script:Db.coolers)
-    }
     foreach ($k in $PartDefs.Keys) {
         $def = $PartDefs[$k]
-        $items = foreach ($x in $src[$k]) { [pscustomobject]@{ Label = (& $def.Fmt $x); Item = $x } }
-        $Ui[$def.Combo].ItemsSource = @($items)
-        $Ui[$def.Combo].Add_SelectionChanged({ if (-not $script:Suppress) { Update-BuildView } })
+        $combo = $Ui[$def.Combo]; $combo.Tag = $k
+        $combo.Add_SelectionChanged({ param($s, $e) if (-not $script:Suppress) { Update-ComboLists -Skip $s.Tag } })
+        $box = $Ui[$def.Price]; $box.Tag = $k
+        $box.Add_TextChanged({
+            param($s, $e)
+            if ($script:Suppress) { return }
+            $sel = $Ui[$PartDefs[$s.Tag].Combo].SelectedItem
+            if (-not $sel) { return }
+            $v = 0.0
+            $txt = ($s.Text -replace ',', '.') -replace '[^\d.]', ''
+            if ([double]::TryParse($txt, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$v) -and $v -ge 0) {
+                if ([double]$sel.Item.price -ne $v) { $sel.Item.price = $v; $script:DbDirty = $true; Update-BuildView }
+            }
+        })
+        $btn = $Ui[$def.Btn]; $btn.Tag = $k
+        $btn.Add_Click({ param($s, $e) $sel = $Ui[$PartDefs[$s.Tag].Combo].SelectedItem; if ($sel) { Open-PriceSearch $sel.Item } })
     }
-}
-
-function Set-BuildInCombos {
-    param($B)
-    $script:Suppress = $true
-    foreach ($k in $PartDefs.Keys) {
-        $combo = $Ui[$PartDefs[$k].Combo]
-        $target = $B[$k]
-        $sel = $null
-        if ($target) { $sel = @($combo.ItemsSource) | Where-Object { $_.Item.id -eq $target.id } | Select-Object -First 1 }
-        $combo.SelectedItem = $sel
-    }
-    $script:Suppress = $false
-    Update-BuildView
-}
-
-function Get-CurrentBuild {
-    $b = @{}
-    foreach ($k in $PartDefs.Keys) {
-        $s = $Ui[$PartDefs[$k].Combo].SelectedItem
-        $b[$k] = if ($s) { $s.Item } else { $null }
-    }
-    $b
+    $Ui.ChkCompatOnly.Add_Click({ Update-ComboLists })
+    $Ui.BtnSavePrices.Add_Click({ [void](Save-Db) })
+    $Ui.BtnIdealoAll.Add_Click({
+        $b = Get-CurrentBuild
+        $parts = @($PartDefs.Keys | Where-Object { $b[$_] -and $b[$_].id -notin 'stock', 'none' })
+        if (-not $parts.Count) { [void][System.Windows.MessageBox]::Show('Choisir ou générer d''abord une configuration.', $AppName); return }
+        foreach ($k in $parts) { Open-PriceSearch $b[$k]; Start-Sleep -Milliseconds 350 }
+        Set-Status "$($parts.Count) recherches Idealo ouvertes : reportez les prix du jour dans les cases « Prix »."
+    })
+    $Window.Add_Closing({
+        param($s, $e)
+        if ($script:DbDirty) {
+            $a = [System.Windows.MessageBox]::Show('Des prix ont été modifiés. Les enregistrer pour les prochaines fois ?', $AppName, 'YesNoCancel', 'Question')
+            if ("$a" -eq 'Cancel') { $e.Cancel = $true }
+            elseif ("$a" -eq 'Yes') { if (-not (Save-Db)) { $e.Cancel = $true } }
+        }
+    })
+    Update-ComboLists
 }
 
 function Update-BuildView {
@@ -1639,8 +1794,142 @@ function Update-BuildView {
         $diff = $budget - $total
         $info += if ($diff -ge 0) { "Reste sur le budget : $([int]$diff) €" } else { "Dépassement du budget : $([int](-$diff)) €" }
     }
+    if ($script:DbDirty) { $info += 'Prix modifiés non enregistrés' }
     $Ui.TxtBuildInfo.Text = $info -join '   ·   '
 }
+
+# ---------------------------------------------------------------- Configurateur : configurations enregistrées
+$ConfigsPath = Join-Path $ScriptDir 'mes-configs.json'
+
+function Get-SavedConfigs {
+    if (-not (Test-Path $ConfigsPath)) { return @() }
+    try {
+        $data = Get-Content -Path $ConfigsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        @($data) | Where-Object { $_ -and $_.name }
+    } catch { @() }
+}
+
+function Write-SavedConfigs {
+    param($List)
+    $json = ConvertTo-Json -InputObject @($List) -Depth 6
+    [IO.File]::WriteAllText($ConfigsPath, $json, (New-Object System.Text.UTF8Encoding $false))
+}
+
+function Update-SavedList {
+    param([string]$Select)
+    $items = @(Get-SavedConfigs | ForEach-Object {
+        [pscustomobject]@{ Label = ('{0}  ·  {1:N0} €  ·  {2}' -f $_.name, [double]$_.total, $_.date); Name = $_.name; Cfg = $_ }
+    })
+    $Ui.CmbSaved.ItemsSource = $items
+    if ($Select) { $Ui.CmbSaved.SelectedItem = $items | Where-Object { $_.Name -eq $Select } | Select-Object -First 1 }
+    $has = $items.Count -gt 0
+    $Ui.BtnCfgLoad.IsEnabled = $has
+    $Ui.BtnCfgDelete.IsEnabled = $has
+}
+
+function Save-CurrentConfig {
+    $b = Get-CurrentBuild
+    if (-not $b.cpu) { [void][System.Windows.MessageBox]::Show('Choisir ou générer d''abord une configuration.', $AppName); return }
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    $total = Get-BuildTotal $b
+    $default = if ($Ui.CmbSaved.SelectedItem) { $Ui.CmbSaved.SelectedItem.Name } else { "PC $($Ui.CmbUsage.SelectedItem) $([int]$total) €" }
+    $name = [Microsoft.VisualBasic.Interaction]::InputBox('Nom de la configuration (ex. « PC de Julien », « Devis client Martin ») :', $AppName, $default)
+    if (-not $name -or -not $name.Trim()) { return }
+    $name = $name.Trim()
+    $list = @(Get-SavedConfigs)
+    if ($list | Where-Object { $_.name -eq $name }) {
+        $a = [System.Windows.MessageBox]::Show("Une configuration « $name » existe déjà. La remplacer ?", $AppName, 'YesNo', 'Question')
+        if ("$a" -ne 'Yes') { return }
+        $list = @($list | Where-Object { $_.name -ne $name })
+    }
+    $parts = [ordered]@{}; $prices = [ordered]@{}; $names = [ordered]@{}
+    foreach ($k in $PartDefs.Keys) {
+        if ($b[$k]) { $parts[$k] = $b[$k].id; $prices[$k] = [double]$b[$k].price; $names[$k] = $b[$k].name }
+    }
+    $entry = [pscustomobject]@{
+        name = $name; date = (Get-Date).ToString('dd/MM/yyyy HH:mm'); budget = $Ui.TxtBudget.Text
+        usage = $Ui.CmbUsage.SelectedIndex; total = [double]$total; parts = $parts; prices = $prices; names = $names
+    }
+    try {
+        Write-SavedConfigs (@($list) + $entry)
+        Update-SavedList -Select $name
+        Set-Status "Configuration « $name » enregistrée ($([int]$total) €)."
+    } catch { [void][System.Windows.MessageBox]::Show("Impossible d'enregistrer : $($_.Exception.Message)", $AppName) }
+}
+
+function Open-SavedConfig {
+    $sel = $Ui.CmbSaved.SelectedItem
+    if (-not $sel) { return }
+    $c = $sel.Cfg
+    $target = @{}; $missing = @()
+    foreach ($k in $PartDefs.Keys) {
+        $id = $c.parts.$k
+        if (-not $id) { continue }
+        $item = Get-SourceList $k | Where-Object { $_.id -eq $id } | Select-Object -First 1
+        if ($item) { $target[$k] = $item } else { $missing += $(if ($c.names.$k) { $c.names.$k } else { $id }) }
+    }
+    if ($c.budget) { $Ui.TxtBudget.Text = "$($c.budget)" }
+    if ($null -ne $c.usage) { $Ui.CmbUsage.SelectedIndex = [int]$c.usage }
+    $Ui.ChkCompatOnly.IsChecked = $false   # afficher la config telle qu'enregistrée, même si une pièce est incompatible
+    Update-ComboLists -Target $target
+    $now = Get-BuildTotal (Get-CurrentBuild)
+    $msg = "Configuration « $($c.name) » ouverte : {0:N0} € lors de l'enregistrement ($($c.date)), {1:N0} € aux prix actuels." -f [double]$c.total, $now
+    Set-Status $msg
+    if ($missing.Count) { [void][System.Windows.MessageBox]::Show("Ces pièces ne sont plus dans le catalogue :`n- $($missing -join "`n- ")`n`nChoisir un remplaçant dans la liste.", $AppName) }
+}
+
+function Remove-SavedConfig {
+    $sel = $Ui.CmbSaved.SelectedItem
+    if (-not $sel) { return }
+    $a = [System.Windows.MessageBox]::Show("Supprimer la configuration « $($sel.Name) » ?", $AppName, 'YesNo', 'Warning')
+    if ("$a" -ne 'Yes') { return }
+    Write-SavedConfigs @(Get-SavedConfigs | Where-Object { $_.name -ne $sel.Name })
+    Update-SavedList
+    Set-Status "Configuration « $($sel.Name) » supprimée."
+}
+
+function Export-BuildHtml {
+    $b = Get-CurrentBuild
+    if (-not $b.cpu) { [void][System.Windows.MessageBox]::Show('Choisir ou générer d''abord une configuration.', $AppName); return }
+    $title = if ($Ui.CmbSaved.SelectedItem) { $Ui.CmbSaved.SelectedItem.Name } else { "Configuration PC $($Ui.CmbUsage.SelectedItem)" }
+    $dlg = New-Object Microsoft.Win32.SaveFileDialog
+    $dlg.Filter = 'Page web (*.html)|*.html'
+    $dlg.FileName = (($title -replace '[\\/:*?"<>|]', '-') + '.html')
+    $dlg.InitialDirectory = [Environment]::GetFolderPath('Desktop')
+    if (-not $dlg.ShowDialog()) { return }
+    function E($s) { [System.Net.WebUtility]::HtmlEncode("$s") }
+    $labels = @{ cpu = 'Processeur'; mb = 'Carte mère'; ram = 'Mémoire'; gpu = 'Carte graphique'; ssd = 'Stockage'; psu = 'Alimentation'; case = 'Boîtier'; cooler = 'Refroidissement' }
+    $tpl = if ($script:Db.priceSearchUrl) { [string]$script:Db.priceSearchUrl } else { 'https://www.idealo.fr/prechcat.html?q={q}' }
+    $rows = foreach ($k in 'cpu', 'mb', 'ram', 'gpu', 'ssd', 'case', 'psu', 'cooler') {
+        $x = $b[$k]
+        if (-not $x) { continue }
+        $link = if ($x.id -in 'stock', 'none') { '' } else { $q = if ($x.q) { $x.q } else { $x.name }; "<a href='$(E ($tpl.Replace('{q}', [uri]::EscapeDataString($q))))'>Prix du jour</a>" }
+        "<tr><td>$(E $labels[$k])</td><td>$(E $x.name)</td><td class='n'>$('{0:N0} €' -f [double]$x.price)</td><td>$link</td></tr>"
+    }
+    $checks = foreach ($c in (Test-Build $b)) {
+        $cls = switch ($c.Gravite) { 'Critique' { 'c' } 'Avertissement' { 'w' } 'OK' { 'o' } default { '' } }
+        "<tr class='$cls'><td>$(E $c.Icone)</td><td>$(E $c.Texte)</td></tr>"
+    }
+    $html = @"
+<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>$(E $title)</title>
+<style>body{font-family:Segoe UI,Arial,sans-serif;margin:28px;color:#0f172a}table{border-collapse:collapse;width:100%;margin-bottom:22px}
+th,td{border:1px solid #e2e8f0;padding:7px 9px;text-align:left}th{background:#e2e8f0}.n{text-align:right;white-space:nowrap}
+tfoot td{font-weight:600;font-size:16px}tr.c td{background:#fee2e2}tr.w td{background:#fef3c7}tr.o td{background:#dcfce7}.muted{color:#64748b}</style></head><body>
+<h1>$(E $title)</h1><p class="muted">Usage : $(E $Ui.CmbUsage.SelectedItem) · établi le $((Get-Date).ToString('dd/MM/yyyy')) avec $AppName · prix indicatifs, vérifier le prix du jour</p>
+<table><tr><th>Composant</th><th>Modèle</th><th>Prix</th><th>Idealo</th></tr>$($rows -join '')
+<tfoot><tr><td colspan="2">Total</td><td class="n">$('{0:N0} €' -f (Get-BuildTotal $b))</td><td></td></tr></tfoot></table>
+<h2>Compatibilité</h2><table>$($checks -join '')</table></body></html>
+"@
+    [IO.File]::WriteAllText($dlg.FileName, $html, (New-Object System.Text.UTF8Encoding $true))
+    Set-Status "Configuration exportée : $($dlg.FileName)"
+    Start-Process $dlg.FileName
+}
+
+$Ui.BtnCfgSave.Add_Click({ Save-CurrentConfig })
+$Ui.BtnCfgLoad.Add_Click({ Open-SavedConfig })
+$Ui.BtnCfgDelete.Add_Click({ Remove-SavedConfig })
+$Ui.BtnCfgExport.Add_Click({ Export-BuildHtml })
+Update-SavedList
 
 # ---------------------------------------------------------------- Rapport HTML
 function Export-Report {
@@ -1819,7 +2108,7 @@ $Ui.BtnCopyBuild.Add_Click({
     [System.Windows.Clipboard]::SetText(($lines -join "`r`n"))
     Set-Status 'Liste des composants copiée dans le presse-papiers.'
 })
-$Ui.BtnOpenDb.Add_Click({ if (Test-Path $DbPath) { Start-Process notepad.exe -ArgumentList "`"$DbPath`"" } })
+$Ui.BtnOpenDb.Add_Click({ if ($script:DbDirty) { [void](Save-Db) }; if (Test-Path $DbPath) { Start-Process notepad.exe -ArgumentList "`"$DbPath`"" } })
 
 # ---------------------------------------------------------------- Démarrage
 Initialize-Builder
