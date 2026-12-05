@@ -286,6 +286,23 @@ function Get-Inventory {
         }
     }
 
+    # --- Capteurs : température ACPI (indicative) et GPU NVIDIA (nvidia-smi)
+    $thermal = @(Get-SafeCim -Class MSAcpi_ThermalZoneTemperature -Namespace 'root/wmi' |
+        ForEach-Object { [math]::Round($_.CurrentTemperature / 10 - 273.15, 0) } | Where-Object { $_ -gt 15 -and $_ -lt 120 })
+    $cpuTemp = if ($thermal.Count) { ($thermal | Measure-Object -Maximum).Maximum } else { $null }
+    $nvGpus = @()
+    $smi = Join-Path $env:SystemRoot 'System32\nvidia-smi.exe'
+    if (-not (Test-Path $smi)) { $smi = Join-Path $env:ProgramFiles 'NVIDIA Corporation\NVSMI\nvidia-smi.exe' }
+    if (Test-Path $smi) {
+        try {
+            $out = & $smi '--query-gpu=name,temperature.gpu,utilization.gpu,fan.speed' '--format=csv,noheader,nounits' 2>$null
+            $nvGpus = @($out | Where-Object { $_ } | ForEach-Object {
+                $p = $_ -split ',\s*'
+                [pscustomobject]@{ Name = $p[0].Trim(); Temp = [int]$p[1]; Util = $p[2].Trim(); Fan = $p[3].Trim() }
+            })
+        } catch { }
+    }
+
     # --- Périphériques en erreur
     $probs = @(Get-SafeCim Win32_PnPEntity -Filter 'ConfigManagerErrorCode <> 0' |
         Where-Object { $_.ConfigManagerErrorCode -notin 24, 45 } |
@@ -331,6 +348,8 @@ function Get-Inventory {
         TpmVersion  = $tpmVer
         Battery     = $battery
         Problems    = $probs
+        CpuTemp     = $cpuTemp
+        NvGpus      = $nvGpus
         PendingReboot = Test-PendingReboot
         UptimeDays  = if ($os -and $os.LastBootUpTime) { [math]::Round(((Get-Date) - $os.LastBootUpTime).TotalDays, 1) } else { 0 }
     }
@@ -775,6 +794,15 @@ function Get-LogAnalysis {
     }
 
     $sorted = @($rows | Sort-Object { $SevOrder[$_.Gravite] }, @{ Expression = { [int]$_.Nombre }; Descending = $true })
+    $counts = @{}
+    foreach ($g in $groups) { $counts[$g.Name] = $g.Count }
+    $kp41Clean = 0
+    foreach ($e in $evs) {
+        if ($e.ProviderName -eq 'Microsoft-Windows-Kernel-Power' -and $e.Id -eq 41) {
+            $bc = 0; try { $bc = [int64]$e.Properties[0].Value } catch { }
+            if ($bc -eq 0) { $kp41Clean++ }
+        }
+    }
     [pscustomobject]@{
         Rows      = $sorted
         Total     = $evs.Count
@@ -783,7 +811,161 @@ function Get-LogAnalysis {
         Bsod      = $bsods.Count
         Dumps     = $dumps.Count
         Days      = $Days
+        Counts    = $counts
+        BsodCodes = @($bsods | ForEach-Object { $_.Code })
+        Kp41Clean = $kp41Clean
     }
+}
+
+# ---------------------------------------------------------------- Bilan de santé
+function New-HState { @{ Sev = 'OK'; N = (New-Object System.Collections.ArrayList); A = (New-Object System.Collections.ArrayList) } }
+
+function Add-HFind {
+    param($St, [string]$Sev, [string]$Note, [string]$Advice)
+    if ($SevOrder[$Sev] -lt $SevOrder[$St.Sev]) { $St.Sev = $Sev }
+    if ($Note) { [void]$St.N.Add($Note) }
+    if ($Advice -and -not $St.A.Contains($Advice)) { [void]$St.A.Add($Advice) }
+}
+
+function Out-HState {
+    param([string]$Comp, $St, [string]$Base)
+    $etat = switch ($St.Sev) { 'Critique' { 'Défaillant / à traiter' } 'Avertissement' { 'À surveiller' } default { 'Bon' } }
+    $det = ((@($Base) + @($St.N)) | Where-Object { $_ }) -join ' · '
+    $adv = if ($St.A.Count) { $St.A -join ' ' } else { 'Rien à faire.' }
+    [pscustomobject]@{ Icone = $SevIcon[$(if ($St.Sev -eq 'Info') { 'OK' } else { $St.Sev })]; Gravite = $(if ($St.Sev -eq 'Info') { 'OK' } else { $St.Sev })
+        Composant = $Comp; Etat = $etat; Details = $det; Conseil = $adv }
+}
+
+function Get-HealthReport {
+    param($Inv, $Logs)
+    $R = New-Object System.Collections.ArrayList
+    $cnt = if ($Logs -and $Logs.Counts) { $Logs.Counts } else { @{} }
+    $per = if ($Logs) { "sur les $($Logs.Days) derniers jours" } else { '(journaux non analysés)' }
+    $codes = if ($Logs) { @($Logs.BsodCodes | ForEach-Object { "$_".ToLower() -replace '^0x0*', '0x' }) } else { @() }
+    function Get-EvCount([string]$k) { if ($cnt.ContainsKey($k)) { [int]$cnt[$k] } else { 0 } }
+    function Get-EvPrefixCount([string]$prefix) { $t = 0; foreach ($k in @($cnt.Keys)) { if ($k -like "$prefix*") { $t += [int]$cnt[$k] } }; $t }
+    function Get-BsodCount([string[]]$list) { @($codes | Where-Object { $list -contains $_ }).Count }
+
+    # ---- Processeur
+    $s = New-HState
+    if ($Inv.CpuTemp) {
+        if ($Inv.CpuTemp -ge 90) { Add-HFind $s 'Critique' "Température très élevée : $($Inv.CpuTemp) °C" 'Dépoussiérer, vérifier que le ventirad tourne et refaire la pâte thermique.' }
+        elseif ($Inv.CpuTemp -ge 80) { Add-HFind $s 'Avertissement' "Température élevée : $($Inv.CpuTemp) °C" 'Dépoussiérer et vérifier le refroidissement.' }
+        else { Add-HFind $s 'OK' "Température : $($Inv.CpuTemp) °C (sonde de la carte mère, indicative)" '' }
+    } else { Add-HFind $s 'OK' 'Température non exposée à Windows (HWiNFO pour la lire)' '' }
+    $n = (Get-EvCount 'Microsoft-Windows-WHEA-Logger|18') + (Get-EvCount 'Microsoft-Windows-WHEA-Logger|1')
+    if ($n) { Add-HFind $s 'Critique' "$n erreur(s) matérielle(s) fatale(s) $per" 'Retirer tout overclocking/undervolt, mettre à jour le BIOS, vérifier alimentation et refroidissement.' }
+    $n = Get-EvCount 'Microsoft-Windows-WHEA-Logger|19'
+    if ($n -ge 5) { Add-HFind $s 'Avertissement' "$n erreurs processeur corrigées $per" 'Souvent un overclocking ou un profil XMP/EXPO instable : tester sans.' }
+    $n = Get-EvCount 'Microsoft-Windows-Kernel-Processor-Power|37'
+    if ($n) { Add-HFind $s 'Avertissement' "Fréquence bridée $n fois $per (souvent la chaleur)" 'Dépoussiérer, vérifier le ventirad et le mode d''alimentation de Windows.' }
+    $n = Get-BsodCount @('0x124', '0x101', '0x9c')
+    if ($n) { Add-HFind $s 'Critique' "$n écran(s) bleu(s) d'erreur matérielle (WHEA / CLOCK_WATCHDOG)" 'Retirer l''overclocking, réinitialiser le BIOS (paramètres par défaut), vérifier l''alimentation.' }
+    [void]$R.Add((Out-HState 'Processeur' $s "$($Inv.CPU.Name)"))
+
+    # ---- Mémoire
+    $s = New-HState
+    $n = Get-EvCount 'Microsoft-Windows-WHEA-Logger|47'
+    if ($n) { Add-HFind $s 'Avertissement' "$n erreur(s) mémoire corrigée(s) $per" 'Tester la mémoire : onglet Réparations > Diagnostic de mémoire Windows (ou MemTest86).' }
+    $n = Get-BsodCount @('0x1a', '0x50', '0xa', '0x139', '0x19', '0x1e')
+    if ($n) { Add-HFind $s 'Avertissement' "$n écran(s) bleu(s) pouvant venir de la RAM" 'Tester la mémoire ; désactiver XMP/EXPO pour voir si les plantages cessent.' }
+    $mods = @($Inv.RamModules)
+    if (@($mods | Select-Object -ExpandProperty Part -Unique).Count -gt 1) { Add-HFind $s 'Info' 'Barrettes de modèles différents (source possible d''instabilité)' '' }
+    [void]$R.Add((Out-HState 'Mémoire (RAM)' $s "$($Inv.RamTotalGB) Go, $($mods.Count) barrette(s)"))
+
+    # ---- Cartes graphiques
+    $tdr = (Get-EvCount 'Display|4101') + (Get-EvPrefixCount 'nvlddmkm|') + (Get-EvPrefixCount 'amdkmdag|')
+    $gb = Get-BsodCount @('0x116', '0x117')
+    foreach ($g in @($Inv.Gpus)) {
+        if ($g.Name -match 'Virtual|Remote|Parsec|Meta|Mirage|DisplayLink') { continue }
+        $s = New-HState
+        if ($g.Name -match 'Microsoft Basic Display|Carte graphique de base Microsoft') { Add-HFind $s 'Critique' 'Pilote générique : carte non reconnue' 'Installer le pilote du fabricant (onglet Pilotes et mises à jour).' }
+        if ($g.ErrorCode -and $g.ErrorCode -ne 0) { Add-HFind $s 'Critique' (Get-DeviceErrorText $g.ErrorCode) (Get-DeviceErrorFix 43) }
+        $nv = @($Inv.NvGpus) | Where-Object { $_ -and $g.Name -like "*$($_.Name -replace '^NVIDIA ', '')*" } | Select-Object -First 1
+        if ($nv) {
+            $t = "Température : $($nv.Temp) °C, charge $($nv.Util) %"
+            if ($nv.Fan -match '^\d') { $t += ", ventilateur $($nv.Fan) %" }
+            if ($nv.Temp -ge 95) { Add-HFind $s 'Critique' $t 'Surchauffe : nettoyer la carte, améliorer la ventilation du boîtier, vérifier les ventilateurs.' }
+            elseif ($nv.Temp -ge 87) { Add-HFind $s 'Avertissement' $t 'Carte chaude : nettoyer les ventilateurs et améliorer le flux d''air.' }
+            else { Add-HFind $s 'OK' $t '' }
+        }
+        if ($tdr) { Add-HFind $s 'Avertissement' "$tdr plantage(s)/réinitialisation(s) du pilote graphique $per" 'Réinstallation propre du pilote (DDU), retirer l''overclocking, vérifier l''alimentation et les câbles PCIe.' }
+        if ($gb) { Add-HFind $s 'Critique' "$gb écran(s) bleu(s) liés à la carte graphique (VIDEO_TDR)" 'Pilote, alimentation, température : si cela persiste avec un pilote propre, la carte peut être défaillante.' }
+        $base = "$($g.Name)$(if ($g.Vram) { ' - ' + (Format-Size $g.Vram) })"
+        [void]$R.Add((Out-HState 'Carte graphique' $s $base))
+    }
+
+    # ---- Disques
+    foreach ($d in @($Inv.Disks)) {
+        $s = New-HState
+        if ($d.Health -eq 'Unhealthy' -or $d.Smart -eq 'Pred Fail') { Add-HFind $s 'Critique' "Santé : $($d.Health) / SMART : $($d.Smart)" 'SAUVEGARDER IMMÉDIATEMENT vos données et remplacer le disque.' }
+        elseif ($d.Health -eq 'Warning') { Add-HFind $s 'Avertissement' 'Santé : avertissement du disque' 'Sauvegarder les données et prévoir le remplacement.' }
+        elseif ($d.Health -eq 'Unknown' -or -not $d.Health) { Add-HFind $s 'OK' 'Santé non lisible' '' }
+        else { Add-HFind $s 'OK' 'Santé : bonne' '' }
+        if ($d.ReadErr -gt 0) { Add-HFind $s 'Critique' "$($d.ReadErr) erreur(s) de lecture non corrigée(s)" 'Sauvegarder les données et remplacer le disque.' }
+        if ($null -ne $d.Wear) {
+            if ($d.Wear -ge 95) { Add-HFind $s 'Critique' "Usure : $($d.Wear) %" 'SSD en fin de vie : sauvegarder et remplacer.' }
+            elseif ($d.Wear -ge 80) { Add-HFind $s 'Avertissement' "Usure : $($d.Wear) %" 'Prévoir le remplacement du SSD.' }
+            else { Add-HFind $s 'OK' "Usure : $($d.Wear) %" '' }
+        }
+        if ($d.Temp -gt 0) {
+            if ($d.Temp -ge 70) { Add-HFind $s 'Avertissement' "Température : $($d.Temp) °C" 'Améliorer la ventilation, ajouter un dissipateur M.2.' }
+            else { Add-HFind $s 'OK' "Température : $($d.Temp) °C" '' }
+        }
+        if ($d.Hours) { Add-HFind $s 'OK' ("{0:N0} h de fonctionnement" -f $d.Hours) '' }
+        $base = "$($d.Name) - $($d.Media) $($d.Bus) - $($d.SizeGB) Go$(if ($d.IsSystem) { ' (Windows)' })"
+        [void]$R.Add((Out-HState "Disque $($d.Num)" $s $base))
+    }
+    $s = New-HState
+    $n = Get-EvCount 'disk|7'; if ($n) { Add-HFind $s 'Critique' "$n secteur(s) défectueux signalé(s) $per" 'Sauvegarder, lancer CHKDSK (onglet Réparations) et prévoir le remplacement du disque concerné.' }
+    $n = (Get-EvCount 'disk|51') + (Get-EvCount 'disk|153') + (Get-EvCount 'disk|11'); if ($n) { Add-HFind $s 'Avertissement' "$n erreur(s) d'accès disque $per" 'Vérifier le câble SATA et le firmware du disque.' }
+    $n = (Get-EvCount 'storahci|129') + (Get-EvCount 'stornvme|129') + (Get-EvCount 'stornvme|11'); if ($n) { Add-HFind $s 'Avertissement' "$n réinitialisation(s) du contrôleur de stockage $per" 'Mettre à jour le firmware du SSD, le BIOS et le pilote du chipset.' }
+    $n = (Get-EvCount 'Ntfs|55') + (Get-EvCount 'Microsoft-Windows-Ntfs|55'); if ($n) { Add-HFind $s 'Avertissement' "$n corruption(s) du système de fichiers $per" 'Onglet Réparations > Planifier CHKDSK complet.' }
+    if ($s.Sev -ne 'OK') { [void]$R.Add((Out-HState 'Stockage (journaux)' $s 'Erreurs disque relevées par Windows')) }
+
+    # ---- Alimentation / stabilité
+    $s = New-HState
+    $n = if ($Logs) { [int]$Logs.Kp41Clean } else { 0 }
+    if ($n -ge 3) { Add-HFind $s 'Critique' "$n extinction(s) brutale(s) sans écran bleu $per" 'Si ce ne sont pas des coupures de courant : alimentation (PSU) suspecte. Vérifier les câbles, les températures, tester avec une autre alimentation.' }
+    elseif ($n -ge 1) { Add-HFind $s 'Avertissement' "$n extinction(s) brutale(s) sans écran bleu $per" 'Coupure de courant ou bouton maintenu ? Sinon surveiller l''alimentation et les températures.' }
+    elseif ($Logs) { Add-HFind $s 'OK' "Aucune extinction brutale $per" '' }
+    if ($Logs -and $Logs.Bsod) { Add-HFind $s 'Avertissement' "$($Logs.Bsod) écran(s) bleu(s) $per" 'Voir le détail des codes dans l''onglet Journaux.' }
+    [void]$R.Add((Out-HState 'Alimentation / stabilité' $s ''))
+
+    # ---- Carte mère / BIOS
+    $s = New-HState
+    $n = Get-EvCount 'Microsoft-Windows-WHEA-Logger|17'
+    if ($n -ge 10) { Add-HFind $s 'Avertissement' "$n erreurs PCI Express corrigées $per" 'Mettre à jour BIOS et chipset ; réinsérer la carte graphique / le SSD ; désactiver la gestion d''alimentation PCIe (ASPM).' }
+    if ($Inv.BIOS.Date) {
+        $age = [math]::Floor(((Get-Date) - $Inv.BIOS.Date).TotalDays / 365.25)
+        if ($age -ge 3) { Add-HFind $s 'Info' "BIOS de $age ans" "Vérifier s'il existe une mise à jour du BIOS sur le site du fabricant." }
+    }
+    [void]$R.Add((Out-HState 'Carte mère / BIOS' $s "$($Inv.Board.Maker) $($Inv.Board.Product) - BIOS $($Inv.BIOS.Version)$(if ($Inv.BIOS.Date) { ' du ' + $Inv.BIOS.Date.ToString('dd/MM/yyyy') })"))
+
+    # ---- Batterie
+    if ($Inv.Battery) {
+        $s = New-HState
+        $w = $Inv.Battery.WearPct
+        if ($w -ge 50) { Add-HFind $s 'Critique' "Usure : $w %" 'Remplacer la batterie.' }
+        elseif ($w -ge 30) { Add-HFind $s 'Avertissement' "Usure : $w %" 'Autonomie réduite : prévoir le remplacement.' }
+        else { Add-HFind $s 'OK' "Usure : $w %" '' }
+        [void]$R.Add((Out-HState 'Batterie' $s "$($Inv.Battery.FullWh) Wh sur $($Inv.Battery.DesignWh) Wh d'origine"))
+    }
+
+    # ---- Périphériques et Windows
+    $s = New-HState
+    $probs = @($Inv.Problems | Where-Object { $_.Code -ne 22 })
+    if ($probs.Count) { Add-HFind $s 'Avertissement' "$($probs.Count) périphérique(s) en erreur : $(($probs | Select-Object -First 3 | ForEach-Object { $_.Name }) -join ', ')" 'Voir l''onglet Pilotes et mises à jour.' }
+    $n = Get-EvCount 'Microsoft-Windows-WindowsUpdateClient|20'
+    if ($n) { Add-HFind $s 'Avertissement' "$n échec(s) de mise à jour Windows $per" 'Onglet Réparations : Réinitialiser Windows Update puis DISM.' }
+    $n = Get-EvCount 'Application Error|1000'
+    if ($n -ge 10) { Add-HFind $s 'Avertissement' "$n plantages d'applications $per" 'Si beaucoup d''applications différentes plantent : tester la RAM et lancer DISM + SFC.' }
+    if ($Inv.PendingReboot) { Add-HFind $s 'Info' 'Redémarrage en attente' 'Redémarrer le PC.' }
+    $sysVol = @($Inv.Volumes) | Where-Object { $_.Letter -eq $env:SystemDrive } | Select-Object -First 1
+    if ($sysVol -and ($sysVol.FreePct -lt 10 -or $sysVol.FreeGB -lt 15)) { Add-HFind $s 'Avertissement' "Disque système presque plein ($($sysVol.FreeGB) Go libres)" 'Onglet Réparations : nettoyer les fichiers temporaires.' }
+    [void]$R.Add((Out-HState 'Windows et périphériques' $s "$($Inv.OS.Caption) $($Inv.OS.DisplayVersion)"))
+
+    @($R | Sort-Object { $SevOrder[$_.Gravite] })
 }
 
 # ---------------------------------------------------------------- Pilotes
@@ -1183,6 +1365,24 @@ function New-Builds {
     </Border>
 
     <TabControl x:Name="Tabs" Margin="8" Padding="6">
+      <!-- ================= SANTÉ ================= -->
+      <TabItem Header="  Santé  ">
+        <DockPanel>
+          <TextBlock x:Name="TxtHealthSummary" DockPanel.Dock="Top" Margin="6" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap" Text="Analyse en cours…"/>
+          <TextBlock DockPanel.Dock="Bottom" Margin="6,2" Foreground="#64748B" TextWrapping="Wrap"
+            Text="Bilan établi à partir des informations du matériel (SMART des disques, capteurs exposés à Windows, nvidia-smi) et des journaux Windows de la période choisie dans l'onglet Journaux. Pour le détail de tous les capteurs (tensions, ventilateurs), utiliser HWiNFO."/>
+          <DataGrid x:Name="GridHealth">
+            <DataGrid.Columns>
+              <DataGridTextColumn Header="" Binding="{Binding Icone}" Width="34" ElementStyle="{StaticResource Center}"/>
+              <DataGridTextColumn Header="Composant" Binding="{Binding Composant}" Width="150" FontWeight="SemiBold" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="État" Binding="{Binding Etat}" Width="140" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Détails" Binding="{Binding Details}" Width="1.3*" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Que faire" Binding="{Binding Conseil}" Width="*" ElementStyle="{StaticResource Wrap}"/>
+            </DataGrid.Columns>
+          </DataGrid>
+        </DockPanel>
+      </TabItem>
+
       <!-- ================= MON PC ================= -->
       <TabItem Header="  Mon PC  ">
         <DataGrid x:Name="GridInv">
@@ -1499,6 +1699,21 @@ function Show-Compat {
     $Ui.TxtCompatSummary.Foreground = if ($c -gt 0) { '#B91C1C' } elseif ($w -gt 0) { '#B45309' } else { '#15803D' }
 }
 
+$script:Health = @()
+function Update-Health {
+    if (-not $script:Inventory) { return }
+    try { $script:Health = @(Get-HealthReport $script:Inventory $script:Logs) } catch { Set-Status "Bilan de santé : $($_.Exception.Message)"; return }
+    $Ui.GridHealth.ItemsSource = $script:Health
+    $c = @($script:Health | Where-Object { $_.Gravite -eq 'Critique' }).Count
+    $w = @($script:Health | Where-Object { $_.Gravite -eq 'Avertissement' }).Count
+    $txt = if ($c) { "⛔ $c composant(s) défaillant(s) ou à traiter, $w à surveiller." }
+           elseif ($w) { "⚠ $w composant(s) à surveiller, le reste est en bon état." }
+           else { '✔ Tous les composants analysés sont en bon état.' }
+    if (-not $script:Logs) { $txt += '  (analyse des journaux en cours…)' }
+    $Ui.TxtHealthSummary.Text = $txt
+    $Ui.TxtHealthSummary.Foreground = if ($c) { '#B91C1C' } elseif ($w) { '#B45309' } else { '#15803D' }
+}
+
 function Start-InventoryScan {
     Start-Background -Status 'Analyse du matériel en cours…' -Work {
         $inv = Get-Inventory
@@ -1510,6 +1725,7 @@ function Start-InventoryScan {
         $script:Issues = $r.Issues
         Show-Inventory $r.Inv
         Show-Compat $r.Issues
+        Update-Health
         Set-Status "Analyse du matériel terminée ($((Get-Date).ToString('HH:mm')))."
     }
 }
@@ -1526,6 +1742,7 @@ function Start-LogScan {
         if ($r.Dumps) { $txt += " · $($r.Dumps) fichier(s) minidump" }
         $Ui.TxtLogSummary.Text = $txt + '.'
         $Ui.TxtLogSummary.Foreground = if ($r.Critical) { '#B91C1C' } elseif ($r.Warnings) { '#B45309' } else { '#15803D' }
+        Update-Health
         Set-Status 'Analyse des journaux terminée.'
     }
 }
@@ -1956,6 +2173,7 @@ table{border-collapse:collapse;width:100%;background:#fff;font-size:13px}th,td{b
 tr.c td{background:#fee2e2}tr.w td{background:#fef3c7}tr.o td{background:#dcfce7}.muted{color:#64748b}</style></head><body>
 <h1>Rapport de diagnostic PC</h1><p class="muted">$(E $env:COMPUTERNAME) - généré le $((Get-Date).ToString('dd/MM/yyyy HH:mm')) par $AppName $AppVersion</p>
 "@)
+    if (@($script:Health).Count) { [void]$sb.Append('<h2>Santé des composants</h2>' + (Table $script:Health @('Gravite', 'Composant', 'Etat', 'Details', 'Conseil') @('Gravité', 'Composant', 'État', 'Détails', 'Que faire'))) }
     [void]$sb.Append('<h2>Configuration</h2>' + (Table $Ui.GridInv.ItemsSource @('Categorie', 'Valeur') @('Composant', 'Détails')))
     [void]$sb.Append('<h2>Compatibilité et défauts</h2>' + (Table $script:Issues @('Gravite', 'Categorie', 'Probleme', 'Solution') @('Gravité', 'Catégorie', 'Problème', 'Solution')))
     if ($script:Logs) { [void]$sb.Append("<h2>Journaux Windows ($($script:Logs.Days) jours)</h2>" + (Table $script:Logs.Rows @('Gravite', 'Source', 'Id', 'Nombre', 'Derniere', 'Diagnostic', 'Solution') @('Gravité', 'Source', 'ID', 'Nb', 'Dernière', 'Diagnostic', 'Réparation'))) }
