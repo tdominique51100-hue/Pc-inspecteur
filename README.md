@@ -4,7 +4,11 @@ Outil Windows 10/11 de diagnostic et de conseil matériel. Il n'y a rien à inst
 
 ## Lancement
 
-**Le plus simple :** copier **`PC Inspecteur.exe`** n'importe où (Bureau, clé USB…), double-cliquer dessus et accepter la demande d'administrateur. L'exe est autonome : il contient le script, la base de composants et l'icône. Il les extrait dans `%LOCALAPPDATA%\PCInspecteur`, où vos prix modifiés sont conservés d'une version à l'autre.
+**Le plus simple : un seul fichier, `PC Inspecteur.exe`.** Il n'y a rien d'autre à copier. On le met sur une clé USB (ou n'importe où), on double-clique dessus et on accepte la demande d'administrateur. L'exe contient tout : le programme, la base de composants et l'icône.
+
+- **Utilisation sur clé USB (portable) :** les prix saisis et les configurations enregistrées vont dans un dossier caché « PC Inspecteur - données » à côté de l'exe. Ils suivent donc la clé d'un PC à l'autre. Sur le PC analysé, le programme ne laisse qu'un dossier temporaire (`%TEMP%\PCInspecteur`).
+- Si l'emplacement de l'exe est en lecture seule, les données vont dans `%LOCALAPPDATA%\PCInspecteur`.
+- Pour mettre à jour, il suffit de remplacer l'exe : les données sont conservées.
 
 **Sans l'exe :** télécharger tout le dépôt (bouton « Code », puis « Download ZIP »), le décompresser et double-cliquer sur `Lancer PC Inspecteur.bat`.
 
@@ -53,7 +57,7 @@ Dans les onglets Santé, Compatibilité, Journaux et Pilotes, chaque ligne en d�
 Le bouton **🤖 Demander à Claude** (en haut de la fenêtre) ouvre un assistant. Le diagnostic du PC peut y être joint : matériel et défauts détectés, sans nom ni fichier personnel. Deux modes :
 
 1. **Mon compte Claude, gratuit ou Pro** : la question et le diagnostic sont copiés, puis claude.ai s'ouvre dans le navigateur. On se connecte avec son compte habituel. C'est gratuit avec un compte gratuit, et avec un compte Pro/Max ce sont les limites de l'abonnement qui s'appliquent. Si la zone de message est vide, faire Ctrl+V.
-2. **Clé API Anthropic** : les réponses s'affichent directement dans le logiciel, avec une vraie conversation. Il faut une clé créée sur console.anthropic.com. C'est un compte distinct de l'abonnement Claude Pro, facturé à l'usage (quelques centimes par question). La clé est enregistrée chiffrée par Windows dans `claude-cle.dat` : seul votre compte Windows sur ce PC peut la lire.
+2. **Clé API Anthropic** : les réponses s'affichent directement dans le logiciel, avec une vraie conversation. Il faut une clé créée sur console.anthropic.com. C'est un compte distinct de l'abonnement Claude Pro, facturé à l'usage (quelques centimes par question). La clé est enregistrée chiffrée par Windows dans `%LOCALAPPDATA%\PCInspecteur\claude-cle.dat` : seul votre compte Windows sur ce PC peut la lire. Elle n'est jamais copiée sur la clé USB et doit donc être saisie sur chaque PC.
 
 Un abonnement Claude Pro ne peut pas servir de clé à un logiciel tiers : c'est pour cela que le mode 1 passe par le navigateur.
 
@@ -62,7 +66,7 @@ Un abonnement Claude Pro ne peut pas servir de clé à un logiciel tiers : c'est
 - Le bouton **Idealo** d'une pièce ouvre la recherche Idealo de ce produit. **Prix du jour de toute la config** ouvre un onglet par pièce.
 - Le prix trouvé se tape dans la case **Prix (€)** : le total et le reste du budget se recalculent tout de suite. **Enregistrer les prix saisis** les garde pour la prochaine fois et pour la génération automatique.
 - **Enregistrer cette config** la garde sous un nom (par exemple « PC de Julien » ou « Devis client Martin »), avec le prix de ce jour-là. À la réouverture, l'outil indique le prix d'origine et le prix actuel.
-- Les fichiers se trouvent à côté du script : `composants.json` pour le catalogue et `mes-configs.json` pour les configurations. Avec l'exe, ils sont dans `%LOCALAPPDATA%\PCInspecteur` et sont conservés lors des mises à jour de l'exe.
+- Les fichiers se trouvent à côté du script : `composants.json` pour le catalogue et `mes-configs.json` pour les configurations. Avec l'exe, ils sont dans le dossier caché « PC Inspecteur - données » à côté de l'exe, et sont conservés lors des mises à jour de l'exe.
 - Si l'adresse de recherche Idealo change, il suffit de modifier `priceSearchUrl` dans `composants.json`.
 
 ## Recompiler l'exe

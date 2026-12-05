@@ -6,11 +6,14 @@
     Windows 10 / 11 - PowerShell 5.1 (intégré à Windows), aucune installation requise.
     Lancer avec « Lancer PC Inspecteur.bat » (demande les droits administrateur).
 #>
-param([switch]$NoElevate)
+param([switch]$NoElevate, [string]$DataDir)
 
 $ErrorActionPreference = 'Continue'
 $ScriptPath = $MyInvocation.MyCommand.Path
 $ScriptDir  = Split-Path -Parent $ScriptPath
+# Dossier des données (prix, configurations) : à côté de l'exe sur une clé USB, sinon à côté du script
+if (-not $DataDir) { $DataDir = $ScriptDir }
+try { if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null } } catch { $DataDir = $ScriptDir }
 $AppName    = 'PC Inspecteur'
 $AppVersion = '1.0'
 
@@ -23,6 +26,7 @@ $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 if ((-not $IsAdmin -and -not $NoElevate) -or [Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') {
     $argList = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$ScriptPath`""
     if ($NoElevate) { $argList += ' -NoElevate' }
+    if ($DataDir -ne $ScriptDir) { $argList += " -DataDir `"$DataDir`"" }
     try {
         if ($IsAdmin -or $NoElevate) { Start-Process powershell.exe -ArgumentList $argList -ErrorAction Stop }
         else { Start-Process powershell.exe -Verb RunAs -ArgumentList $argList -ErrorAction Stop }
@@ -1051,7 +1055,9 @@ function Install-WinUpdates {
 # ===========================================================================
 #  CONFIGURATEUR DE PC
 # ===========================================================================
-$DbPath = Join-Path $ScriptDir 'composants.json'
+$DbPath = Join-Path $DataDir 'composants.json'
+if (-not (Test-Path $DbPath) -and (Test-Path (Join-Path $ScriptDir 'composants.json'))) { Copy-Item (Join-Path $ScriptDir 'composants.json') $DbPath -ErrorAction SilentlyContinue }
+if (-not (Test-Path $DbPath)) { $DbPath = Join-Path $ScriptDir 'composants.json' }
 $script:Db = $null
 try { $script:Db = Get-Content -Path $DbPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
 
@@ -2050,7 +2056,7 @@ function Update-BuildView {
 }
 
 # ---------------------------------------------------------------- Configurateur : configurations enregistrées
-$ConfigsPath = Join-Path $ScriptDir 'mes-configs.json'
+$ConfigsPath = Join-Path $DataDir 'mes-configs.json'
 
 function Get-SavedConfigs {
     if (-not (Test-Path $ConfigsPath)) { return @() }
@@ -2365,7 +2371,10 @@ $Ui.BtnOpenDb.Add_Click({ if ($script:DbDirty) { [void](Save-Db) }; if (Test-Pat
 
 # ---------------------------------------------------------------- Assistant Claude
 # Deux modes : compte Claude (gratuit ou Pro) dans le navigateur, ou clé API Anthropic (réponses dans le logiciel).
-$ClaudeKeyPath = Join-Path $ScriptDir 'claude-cle.dat'   # clé chiffrée par Windows (DPAPI), lisible seulement par cet utilisateur sur ce PC
+# Clé chiffrée par Windows (DPAPI) : lisible seulement par cet utilisateur sur ce PC, donc rangée sur le PC et pas sur la clé USB
+$ClaudeKeyDir = Join-Path $env:LOCALAPPDATA 'PCInspecteur'
+if (-not (Test-Path $ClaudeKeyDir)) { New-Item -ItemType Directory -Path $ClaudeKeyDir -Force | Out-Null }
+$ClaudeKeyPath = Join-Path $ClaudeKeyDir 'claude-cle.dat'
 $ClaudeModel = 'claude-opus-5-5'
 $script:ClaudeHistory = New-Object System.Collections.ArrayList
 

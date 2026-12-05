@@ -1,6 +1,8 @@
 // Lanceur « PC Inspecteur.exe »
-// Embarque PCInspecteur.ps1, composants.json et icone.ico, les extrait dans
-// %LOCALAPPDATA%\PCInspecteur puis lance l'interface via PowerShell 5.1 (sans console).
+// Embarque PCInspecteur.ps1, composants.json et icone.ico. Le programme est extrait dans
+// %TEMP%\PCInspecteur ; les données (prix, configurations) vont dans le dossier caché
+// « PC Inspecteur - données » à côté de l'exe (usage portable sur clé USB), ou dans
+// %LOCALAPPDATA%\PCInspecteur si cet emplacement est en lecture seule.
 // Compatible C# 5 / .NET Framework 4 (compilable avec le csc.exe intégré à Windows).
 using System;
 using System.ComponentModel;
@@ -50,13 +52,19 @@ static class Program
 
         try
         {
-            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCInspecteur");
+            // Programme : extrait dans le dossier temporaire du PC (rien à installer, rien à copier à côté de l'exe).
+            string dir = Path.Combine(Path.GetTempPath(), "PCInspecteur");
             Directory.CreateDirectory(dir);
             string script = Path.Combine(dir, "PCInspecteur.ps1");
             Extract("PCInspecteur.ps1", script, true);
             Extract("icone.ico", Path.Combine(dir, "icone.ico"), true);
-            // Les prix modifiés par l'utilisateur sont conservés d'une version à l'autre.
-            Extract("composants.json", Path.Combine(dir, "composants.json"), false);
+
+            // Données (prix saisis, configurations) : à côté de l'exe (clé USB) si on peut y écrire,
+            // sinon dans %LOCALAPPDATA%\PCInspecteur.
+            string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCInspecteur");
+            string data = PortableDataDir(Path.GetDirectoryName(exePath), local) ?? local;
+            Directory.CreateDirectory(data);
+            Extract("composants.json", Path.Combine(data, "composants.json"), false);
 
             // PowerShell 64 bits même si ce lanceur tournait en 32 bits.
             string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
@@ -66,6 +74,7 @@ static class Program
 
             string arguments = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File \"" + script + "\"";
             if (noElevate) arguments += " -NoElevate";
+            arguments += " -DataDir \"" + data.TrimEnd('\\') + "\"";
 
             ProcessStartInfo psi = new ProcessStartInfo(ps, arguments);
             psi.UseShellExecute = false;
@@ -79,6 +88,32 @@ static class Program
             MessageBoxW(IntPtr.Zero, "Impossible de démarrer " + AppName + " :\n\n" + ex.Message, AppName, 0x10);
             return 1;
         }
+    }
+
+    // Dossier caché « PC Inspecteur - données » à côté de l'exe ; null si l'emplacement est en lecture seule.
+    static string PortableDataDir(string exeDir, string local)
+    {
+        try
+        {
+            string d = Path.Combine(exeDir, "PC Inspecteur - données");
+            bool isNew = !Directory.Exists(d);
+            DirectoryInfo di = Directory.CreateDirectory(d);
+            string test = Path.Combine(d, ".test");
+            File.WriteAllText(test, "ok");
+            File.Delete(test);
+            if (isNew)
+            {
+                di.Attributes |= FileAttributes.Hidden;
+                // Reprend les prix et configurations d'une version précédente installée sur ce PC.
+                foreach (string f in new string[] { "composants.json", "mes-configs.json" })
+                {
+                    string src = Path.Combine(local, f);
+                    if (File.Exists(src) && !File.Exists(Path.Combine(d, f))) File.Copy(src, Path.Combine(d, f));
+                }
+            }
+            return d;
+        }
+        catch (Exception) { return null; }
     }
 
     static void Extract(string resource, string target, bool overwrite)
