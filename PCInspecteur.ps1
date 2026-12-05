@@ -1353,6 +1353,7 @@ function New-Builds {
           <TextBlock x:Name="TxtAdmin" Foreground="#94A3B8" Margin="18,0,0,0" VerticalAlignment="Center"/>
         </StackPanel>
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+          <Button x:Name="BtnShot" Content="📷 Capture" Background="#64748B" ToolTip="Capture de la fenêtre : copiée dans le presse-papiers et enregistrée sur le Bureau"/>
           <Button x:Name="BtnClaude" Content="🤖 Demander à Claude" Background="#D97757"/>
           <Button x:Name="BtnAll" Content="Tout analyser"/>
           <Button x:Name="BtnExport" Content="Exporter le rapport" Background="#0F766E"/>
@@ -1691,30 +1692,30 @@ $JobTimer.Start()
 function Show-Inventory {
     param($Inv)
     $rows = New-Object System.Collections.ArrayList
-    function R($c, $v) { [void]$rows.Add([pscustomobject]@{ Categorie = $c; Valeur = "$v" }) }
-    R 'Ordinateur' "$($Inv.ComputerName) - $($Inv.System.Maker) $($Inv.System.Model)$(if ($Inv.System.Laptop) { ' (portable)' })"
-    R 'Windows' "$($Inv.OS.Caption) $($Inv.OS.DisplayVersion) - build $($Inv.OS.Build) - $($Inv.OS.Arch)$(if ($Inv.OS.Install) { " - installé le $($Inv.OS.Install.ToString('dd/MM/yyyy'))" })"
-    R 'Démarrage' "Firmware : $($Inv.Firmware)  ·  Secure Boot : $($Inv.SecureBoot)  ·  TPM : $(if ($Inv.TpmVersion) { $Inv.TpmVersion } elseif ($Inv.TpmPresent -eq $false) { 'absent / désactivé' } else { 'inconnu' })  ·  Allumé depuis $($Inv.UptimeDays) j"
-    R 'Processeur' "$($Inv.CPU.Name) - $($Inv.CPU.Cores) cœurs / $($Inv.CPU.Threads) threads - $($Inv.CPU.MaxClock) MHz - socket $($Inv.CPU.Socket)"
-    R 'Carte mère' "$($Inv.Board.Maker) $($Inv.Board.Product)"
-    R 'BIOS' "$($Inv.BIOS.Vendor) version $($Inv.BIOS.Version)$(if ($Inv.BIOS.Date) { " du $($Inv.BIOS.Date.ToString('dd/MM/yyyy'))" })"
-    R 'Mémoire (total)' "$($Inv.RamTotalGB) Go utilisables - $(@($Inv.RamModules).Count) barrette(s) sur $($Inv.RamSlots) emplacement(s)$(if ($Inv.RamMaxGB) { " - maximum $($Inv.RamMaxGB) Go" })"
+    function Add-InvRow($c, $v) { [void]$rows.Add([pscustomobject]@{ Categorie = $c; Valeur = "$v" }) }
+    Add-InvRow 'Ordinateur' "$($Inv.ComputerName) - $($Inv.System.Maker) $($Inv.System.Model)$(if ($Inv.System.Laptop) { ' (portable)' })"
+    Add-InvRow 'Windows' "$($Inv.OS.Caption) $($Inv.OS.DisplayVersion) - build $($Inv.OS.Build) - $($Inv.OS.Arch)$(if ($Inv.OS.Install) { " - installé le $($Inv.OS.Install.ToString('dd/MM/yyyy'))" })"
+    Add-InvRow 'Démarrage' "Firmware : $($Inv.Firmware)  ·  Secure Boot : $($Inv.SecureBoot)  ·  TPM : $(if ($Inv.TpmVersion) { $Inv.TpmVersion } elseif ($Inv.TpmPresent -eq $false) { 'absent / désactivé' } else { 'inconnu' })  ·  Allumé depuis $($Inv.UptimeDays) j"
+    Add-InvRow 'Processeur' "$($Inv.CPU.Name) - $($Inv.CPU.Cores) cœurs / $($Inv.CPU.Threads) threads - $($Inv.CPU.MaxClock) MHz - socket $($Inv.CPU.Socket)"
+    Add-InvRow 'Carte mère' "$($Inv.Board.Maker) $($Inv.Board.Product)"
+    Add-InvRow 'BIOS' "$($Inv.BIOS.Vendor) version $($Inv.BIOS.Version)$(if ($Inv.BIOS.Date) { " du $($Inv.BIOS.Date.ToString('dd/MM/yyyy'))" })"
+    Add-InvRow 'Mémoire (total)' "$($Inv.RamTotalGB) Go utilisables - $(@($Inv.RamModules).Count) barrette(s) sur $($Inv.RamSlots) emplacement(s)$(if ($Inv.RamMaxGB) { " - maximum $($Inv.RamMaxGB) Go" })"
     foreach ($m in $Inv.RamModules) {
-        R "   Barrette $($m.Slot)" "$($m.CapacityGB) Go $($m.Type) - $($m.Configured) MT/s (annoncée $($m.Speed)) - $($m.Maker) $($m.Part)"
+        Add-InvRow "   Barrette $($m.Slot)" "$($m.CapacityGB) Go $($m.Type) - $($m.Configured) MT/s (annoncée $($m.Speed)) - $($m.Maker) $($m.Part)"
     }
     foreach ($g in $Inv.Gpus) {
-        R 'Carte graphique' "$($g.Name)$(if ($g.Vram) { ' - ' + (Format-Size $g.Vram) }) - pilote $($g.DriverVersion)$(if ($g.DriverDate) { ' du ' + $g.DriverDate.ToString('dd/MM/yyyy') })$(if ($g.Resolution) { ' - ' + $g.Resolution })"
+        Add-InvRow 'Carte graphique' "$($g.Name)$(if ($g.Vram) { ' - ' + (Format-Size $g.Vram) }) - pilote $($g.DriverVersion)$(if ($g.DriverDate) { ' du ' + $g.DriverDate.ToString('dd/MM/yyyy') })$(if ($g.Resolution) { ' - ' + $g.Resolution })"
     }
     foreach ($d in $Inv.Disks) {
         $extra = @()
         if ($null -ne $d.Temp -and $d.Temp -gt 0) { $extra += "$($d.Temp) °C" }
         if ($null -ne $d.Wear) { $extra += "usure $($d.Wear) %" }
         if ($d.Hours) { $extra += "$($d.Hours) h de fonctionnement" }
-        R "Disque $($d.Num)$(if ($d.IsSystem) { ' (système)' })" "$($d.Name) - $($d.Media) $($d.Bus) - $($d.SizeGB) Go - santé : $($d.Health)$(if ($extra) { ' - ' + ($extra -join ', ') })"
+        Add-InvRow "Disque $($d.Num)$(if ($d.IsSystem) { ' (système)' })" "$($d.Name) - $($d.Media) $($d.Bus) - $($d.SizeGB) Go - santé : $($d.Health)$(if ($extra) { ' - ' + ($extra -join ', ') })"
     }
-    foreach ($v in $Inv.Volumes) { R "   Lecteur $($v.Letter)" "$($v.Label) $($v.FS) - $($v.FreeGB) Go libres sur $($v.SizeGB) Go ($($v.FreePct) %)" }
-    if ($Inv.Battery) { R 'Batterie' "$($Inv.Battery.FullWh) Wh sur $($Inv.Battery.DesignWh) Wh d'origine (usure $($Inv.Battery.WearPct) %)" }
-    R 'Périphériques en erreur' $(if (@($Inv.Problems).Count) { (@($Inv.Problems) | ForEach-Object { $_.Name }) -join ' ; ' } else { 'Aucun' })
+    foreach ($v in $Inv.Volumes) { Add-InvRow "   Lecteur $($v.Letter)" "$($v.Label) $($v.FS) - $($v.FreeGB) Go libres sur $($v.SizeGB) Go ($($v.FreePct) %)" }
+    if ($Inv.Battery) { Add-InvRow 'Batterie' "$($Inv.Battery.FullWh) Wh sur $($Inv.Battery.DesignWh) Wh d'origine (usure $($Inv.Battery.WearPct) %)" }
+    Add-InvRow 'Périphériques en erreur' $(if (@($Inv.Problems).Count) { (@($Inv.Problems) | ForEach-Object { $_.Name }) -join ' ; ' } else { 'Aucun' })
     $Ui.GridInv.ItemsSource = $rows
 }
 
@@ -2575,6 +2576,24 @@ function Show-Claude {
     $script:ClaudeUi.TxtAsk.Focus() | Out-Null
 }
 $Ui.BtnClaude.Add_Click({ Show-Claude })
+
+# Capture de la fenêtre du logiciel (sans droit particulier : rendu WPF interne, pas de capture de l'écran entier)
+function Save-WindowShot {
+    try {
+        $src = $Window.Content
+        $dpi = [System.Windows.Media.VisualTreeHelper]::GetDpi($Window)
+        $w = [int]($src.ActualWidth * $dpi.DpiScaleX); $h = [int]($src.ActualHeight * $dpi.DpiScaleY)
+        $bmp = New-Object System.Windows.Media.Imaging.RenderTargetBitmap($w, $h, 96 * $dpi.DpiScaleX, 96 * $dpi.DpiScaleY, [System.Windows.Media.PixelFormats]::Pbgra32)
+        $bmp.Render($src)
+        [System.Windows.Clipboard]::SetImage($bmp)
+        $enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
+        $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($bmp))
+        $f = Join-Path ([Environment]::GetFolderPath('Desktop')) ("PC Inspecteur {0:yyyy-MM-dd HH-mm-ss}.png" -f (Get-Date))
+        $fs = [IO.File]::Create($f); try { $enc.Save($fs) } finally { $fs.Close() }
+        Set-Status "Capture copiée (Ctrl+V pour la coller) et enregistrée sur le Bureau : $(Split-Path $f -Leaf)"
+    } catch { Set-Status "Capture impossible : $($_.Exception.Message). Utilisez Windows+Maj+S." }
+}
+$Ui.BtnShot.Add_Click({ Save-WindowShot })
 
 
 # ---------------------------------------------------------------- Solutions : un remède pour chaque défaut
