@@ -6,7 +6,7 @@ Outil Windows 10/11 de diagnostic et de conseil matériel. Il n'y a rien à inst
 
 **Le plus simple : un seul fichier, `PC Inspecteur.exe`.** Il n'y a rien d'autre à copier. On le met sur une clé USB (ou n'importe où), on double-clique dessus et on accepte la demande d'administrateur. L'exe contient tout : le programme, la base de composants et l'icône.
 
-- **Utilisation sur clé USB (portable) :** les prix saisis et les configurations enregistrées vont dans un dossier caché « PC Inspecteur - données » à côté de l'exe. Ils suivent donc la clé d'un PC à l'autre. Sur le PC analysé, le programme ne laisse qu'un dossier temporaire (`%TEMP%\PCInspecteur`).
+- **Utilisation sur clé USB (portable) :** les prix saisis et les configurations enregistrées vont dans un dossier caché « PC Inspecteur - données » à côté de l'exe. Ils suivent donc la clé d'un PC à l'autre. Sur le PC analysé, le programme lui-même est extrait dans `%LOCALAPPDATA%\PCInspecteur`.
 - Si l'emplacement de l'exe est en lecture seule, les données vont dans `%LOCALAPPDATA%\PCInspecteur`.
 - Pour mettre à jour, il suffit de remplacer l'exe : les données sont conservées.
 
