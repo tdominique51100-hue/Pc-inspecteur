@@ -76,4 +76,10 @@ Après une modification de `PCInspecteur.ps1` ou de `composants.json`, lancer `e
 ## En cas de blocage
 
 - **Windows SmartScreen ou l'antivirus** : l'exe n'est pas signé numériquement, Windows peut donc le signaler comme « éditeur inconnu ». Pour SmartScreen, cliquer sur « Informations complémentaires », puis « Exécuter quand même ».
+- **L'antivirus bloque ou met l'exe en quarantaine** (fausse alerte) :
+  - le restaurer depuis la quarantaine (Sécurité Windows > Protection contre les virus et menaces > Historique de protection > Autoriser) ;
+  - ajouter une exclusion pour le dossier de l'exe ;
+  - signaler le faux positif sur https://www.microsoft.com/wdsi/filesubmission.
+
+  Depuis la version 1.1, l'exe exécute le script en interne avec le moteur PowerShell de Windows, sans lancer de PowerShell caché, ce qui réduit ces fausses alertes.
 - **Rien ne s'affiche** : faire un clic droit sur `PCInspecteur.ps1`, puis « Exécuter avec PowerShell », pour voir le message d'erreur.

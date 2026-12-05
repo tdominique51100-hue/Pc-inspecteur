@@ -6,7 +6,7 @@
     Windows 10 / 11 - PowerShell 5.1 (intégré à Windows), aucune installation requise.
     Lancer avec « Lancer PC Inspecteur.bat » (demande les droits administrateur).
 #>
-param([switch]$NoElevate, [string]$DataDir)
+param([switch]$NoElevate, [string]$DataDir, [string]$AppDir)
 
 $ErrorActionPreference = 'Continue'
 # Les erreurs inattendues sont notées dans erreur-demarrage.log ; si la fenêtre n'a pas pu s'ouvrir, elles sont affichées.
@@ -17,12 +17,13 @@ trap {
     continue
 }
 $ScriptPath = $MyInvocation.MyCommand.Path
-$ScriptDir  = Split-Path -Parent $ScriptPath
+# AppDir : fourni par « PC Inspecteur.exe », qui exécute ce script directement (sans fichier .ps1 sur le disque)
+$ScriptDir  = if ($AppDir) { $AppDir } else { Split-Path -Parent $ScriptPath }
 # Dossier des données (prix, configurations) : à côté de l'exe sur une clé USB, sinon à côté du script
 if (-not $DataDir) { $DataDir = $ScriptDir }
 try { if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null } } catch { $DataDir = $ScriptDir }
 $AppName    = 'PC Inspecteur'
-$AppVersion = '1.0'
+$AppVersion = '1.1'
 
 # ---------------------------------------------------------------------------
 #  Élévation administrateur + mode STA (obligatoire pour WPF)
@@ -30,7 +31,7 @@ $AppVersion = '1.0'
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
 
-if ((-not $IsAdmin -and -not $NoElevate) -or [Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') {
+if ($ScriptPath -and ((-not $IsAdmin -and -not $NoElevate) -or [Threading.Thread]::CurrentThread.ApartmentState -ne 'STA')) {
     $argList = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$ScriptPath`""
     if ($NoElevate) { $argList += ' -NoElevate' }
     if ($DataDir -ne $ScriptDir) { $argList += " -DataDir `"$DataDir`"" }
@@ -44,18 +45,7 @@ if ((-not $IsAdmin -and -not $NoElevate) -or [Threading.Thread]::CurrentThread.A
     }
 }
 
-try { Unblock-File -Path (Join-Path $ScriptDir '*') -ErrorAction SilentlyContinue } catch { }
-
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
-
-# Masque la console PowerShell
-try {
-    Add-Type -Namespace PCI -Name Win -MemberDefinition @'
-[DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();
-[DllImport("user32.dll")]   public static extern bool ShowWindow(System.IntPtr h, int n);
-'@ -ErrorAction Stop
-    [void][PCI.Win]::ShowWindow([PCI.Win]::GetConsoleWindow(), 0)
-} catch { }
 
 # ===========================================================================
 #  FONCTIONS D'ANALYSE (exécutées aussi en arrière-plan dans des runspaces)
@@ -1853,8 +1843,13 @@ function Invoke-Repair {
         } else {
             $cmd = "`$Host.UI.RawUI.WindowTitle = '$AppName - $($R.T -replace "'", "''")'`nWrite-Host '$($R.T -replace "'", "''")' -ForegroundColor Cyan`n" + $R.C +
                    "`nWrite-Host ''`nWrite-Host 'Terminé. Vous pouvez fermer cette fenêtre.' -ForegroundColor Green"
-            $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
-            $p = @{ FilePath = 'powershell.exe'; ArgumentList = "-NoProfile -ExecutionPolicy Bypass -NoExit -EncodedCommand $enc" }
+            # Script lisible enregistré dans %LOCALAPPDATA%\PCInspecteur\taches, puis ouvert dans une fenêtre visible
+            $dir = Join-Path $env:LOCALAPPDATA 'PCInspecteur\taches'
+            if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+            Get-ChildItem $dir -Filter *.ps1 -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-1) } | Remove-Item -Force -ErrorAction SilentlyContinue
+            $file = Join-Path $dir ("tache-{0:yyyyMMdd-HHmmss}.ps1" -f (Get-Date))
+            [IO.File]::WriteAllText($file, $cmd, (New-Object Text.UTF8Encoding $true))
+            $p = @{ FilePath = 'powershell.exe'; ArgumentList = "-NoProfile -ExecutionPolicy RemoteSigned -NoExit -File `"$file`"" }
             if (-not $IsAdmin) { $p.Verb = 'RunAs' }
             Start-Process @p
         }

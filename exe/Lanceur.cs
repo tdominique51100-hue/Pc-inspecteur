@@ -1,6 +1,7 @@
 // Lanceur « PC Inspecteur.exe »
-// Embarque PCInspecteur.ps1, composants.json et icone.ico. Le programme est extrait dans
-// %LOCALAPPDATA%\PCInspecteur ; les données (prix, configurations) vont dans le dossier caché
+// Embarque PCInspecteur.ps1, composants.json et icone.ico. Le script est exécuté dans ce
+// processus avec le moteur PowerShell 5.1 de Windows (pas de powershell.exe lancé en caché) ;
+// l'icône est extraite dans %LOCALAPPDATA%\PCInspecteur ; les données (prix, configurations) vont dans le dossier caché
 // « PC Inspecteur - données » à côté de l'exe (usage portable sur clé USB), ou dans
 // %LOCALAPPDATA%\PCInspecteur si cet emplacement est en lecture seule.
 // Compatible C# 5 / .NET Framework 4 (compilable avec le csc.exe intégré à Windows).
@@ -15,9 +16,9 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyTitle("PC Inspecteur")]
 [assembly: AssemblyDescription("Diagnostic matériel, compatibilité, journaux, pilotes et configurateur PC")]
 [assembly: AssemblyProduct("PC Inspecteur")]
-[assembly: AssemblyCopyright("")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyCopyright("PC Inspecteur")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 static class Program
 {
@@ -52,13 +53,12 @@ static class Program
 
         try
         {
-            // Programme : extrait dans %LOCALAPPDATA%\PCInspecteur (rien à copier à côté de l'exe).
+            // Fichiers annexes (icône) dans %LOCALAPPDATA%\PCInspecteur. Le script, lui, n'est jamais écrit sur le disque :
+            // il est exécuté directement par ce programme (moteur PowerShell de Windows chargé en interne).
             string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCInspecteur");
-            string dir = local;
-            Directory.CreateDirectory(dir);
-            string script = Path.Combine(dir, "PCInspecteur.ps1");
-            Extract("PCInspecteur.ps1", script, true);
-            Extract("icone.ico", Path.Combine(dir, "icone.ico"), true);
+            Directory.CreateDirectory(local);
+            Extract("icone.ico", Path.Combine(local, "icone.ico"), true);
+            try { File.Delete(Path.Combine(local, "PCInspecteur.ps1")); } catch (Exception) { }   // ancienne version
 
             // Données (prix saisis, configurations) : à côté de l'exe (clé USB) si on peut y écrire,
             // sinon dans %LOCALAPPDATA%\PCInspecteur.
@@ -66,37 +66,53 @@ static class Program
             Directory.CreateDirectory(data);
             Extract("composants.json", Path.Combine(data, "composants.json"), false);
 
-            // PowerShell 64 bits même si ce lanceur tournait en 32 bits.
-            string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-            string sys = (Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess) ? "Sysnative" : "System32";
-            string ps = Path.Combine(winDir, sys + @"\WindowsPowerShell\v1.0\powershell.exe");
-            if (!File.Exists(ps)) ps = "powershell.exe";
+            string code;
+            using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("PCInspecteur.ps1"))
+            using (StreamReader r = new StreamReader(s, System.Text.Encoding.UTF8))
+                code = r.ReadToEnd();
 
-            string arguments = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File \"" + script + "\"";
-            if (noElevate) arguments += " -NoElevate";
-            arguments += " -DataDir \"" + data.TrimEnd('\\') + "\"";
-
-            ProcessStartInfo psi = new ProcessStartInfo(ps, arguments);
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            psi.WorkingDirectory = dir;
-            string log = Path.Combine(local, "erreur-demarrage.log");
-            try { File.Delete(log); } catch (Exception) { }
-            Process p = Process.Start(psi);
-            // Si PowerShell s'arrête tout de suite en erreur, on le dit au lieu de ne rien afficher.
-            if (p != null && p.WaitForExit(20000) && p.ExitCode != 0 && p.ExitCode != 2)   // 2 : le script a déjà affiché l'erreur
-            {
-                MessageBoxW(IntPtr.Zero, "PC Inspecteur s'est arrêté au démarrage (code " + p.ExitCode + ").\n\n" +
-                    "Causes possibles : antivirus qui bloque PowerShell, ou PowerShell désactivé sur ce PC.\n\n" +
-                    "Essai manuel : clic droit sur " + script + " puis « Exécuter avec PowerShell ».", AppName, 0x10);
-                return 1;
-            }
+            RunScript(code, local, data, noElevate);
             return 0;
         }
         catch (Exception ex)
         {
+            while (ex is TargetInvocationException && ex.InnerException != null) ex = ex.InnerException;
             MessageBoxW(IntPtr.Zero, "Impossible de démarrer " + AppName + " :\n\n" + ex.Message, AppName, 0x10);
             return 1;
+        }
+    }
+
+    // Exécute le script dans ce processus, sur le thread STA principal (nécessaire pour la fenêtre WPF).
+    // System.Management.Automation (PowerShell 5.1, intégré à Windows) est chargé par réflexion :
+    // aucune référence n'est nécessaire à la compilation.
+    static void RunScript(string code, string appDir, string dataDir, bool noElevate)
+    {
+        Assembly sma = Assembly.Load("System.Management.Automation, Version=3.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35");
+        Type tIss = sma.GetType("System.Management.Automation.Runspaces.InitialSessionState", true);
+        Type tRf = sma.GetType("System.Management.Automation.Runspaces.RunspaceFactory", true);
+        Type tOpt = sma.GetType("System.Management.Automation.Runspaces.PSThreadOptions", true);
+        Type tPs = sma.GetType("System.Management.Automation.PowerShell", true);
+
+        object iss = tIss.GetMethod("CreateDefault", Type.EmptyTypes).Invoke(null, null);
+        object rs = tRf.GetMethod("CreateRunspace", new Type[] { tIss }).Invoke(null, new object[] { iss });
+        Type tRs = rs.GetType();
+        tRs.GetProperty("ThreadOptions").SetValue(rs, Enum.Parse(tOpt, "UseCurrentThread"), null);
+        tRs.GetProperty("ApartmentState").SetValue(rs, System.Threading.ApartmentState.STA, null);
+        tRs.GetMethod("Open", Type.EmptyTypes).Invoke(rs, null);
+        try
+        {
+            object ps = tPs.GetMethod("Create", Type.EmptyTypes).Invoke(null, null);
+            tPs.GetProperty("Runspace").SetValue(ps, rs, null);
+            MethodInfo addParam = tPs.GetMethod("AddParameter", new Type[] { typeof(string), typeof(object) });
+            tPs.GetMethod("AddScript", new Type[] { typeof(string) }).Invoke(ps, new object[] { code });
+            addParam.Invoke(ps, new object[] { "AppDir", appDir });
+            addParam.Invoke(ps, new object[] { "DataDir", dataDir });
+            if (noElevate) addParam.Invoke(ps, new object[] { "NoElevate", true });
+            tPs.GetMethod("Invoke", Type.EmptyTypes).Invoke(ps, null);
+        }
+        finally
+        {
+            try { tRs.GetMethod("Close", Type.EmptyTypes).Invoke(rs, null); } catch (Exception) { }
         }
     }
 
