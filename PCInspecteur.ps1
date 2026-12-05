@@ -23,7 +23,7 @@ $ScriptDir  = if ($AppDir) { $AppDir } else { Split-Path -Parent $ScriptPath }
 if (-not $DataDir) { $DataDir = $ScriptDir }
 try { if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null } } catch { $DataDir = $ScriptDir }
 $AppName    = 'PC Inspecteur'
-$AppVersion = '1.2'
+$AppVersion = '1.2.1'
 
 # ---------------------------------------------------------------------------
 #  Élévation administrateur + mode STA (obligatoire pour WPF)
@@ -2871,8 +2871,8 @@ foreach ($gn in 'GridCompat', 'GridHealth', 'GridLogs', 'GridDrivers') {
 
 # ---------------------------------------------------------------- Mise à jour du logiciel
 # version.json (dans le dépôt GitHub) : { "version": "1.2", "sha256": "...", "notes": "..." }
-$UpdateBase = 'https://raw.githubusercontent.com/tdominique51100-hue/outil-pc/main/'
-$UpdatePage = 'https://github.com/tdominique51100-hue/outil-pc'
+$UpdateBase = 'https://raw.githubusercontent.com/tdominique51100-hue/pc-inspecteur/main/'
+$UpdatePage = 'https://github.com/tdominique51100-hue/pc-inspecteur'
 $script:UpdateInfo = $null
 
 function Start-UpdateCheck {

@@ -1,5 +1,5 @@
 {
-  "version": "1.2",
-  "sha256": "CA05AE742BA360FC26B28BE2E1A435577EBEDFFE13D608D3F819EEFF71E31D4C",
-  "notes": "- Vérification et installation des mises à jour depuis le logiciel (bouton « Mises à jour »)"
+  "version": "1.2.1",
+  "sha256": "0DB10CC02A7F90A2716C709BC7AE4038AA541E238FF88DEAB3F85513F1ED4DC2",
+  "notes": "- Version de test de la mise à jour automatique\n- Le logiciel utilise la nouvelle adresse du dépôt (pc-inspecteur)"
 }
