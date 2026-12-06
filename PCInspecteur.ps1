@@ -23,7 +23,7 @@ $ScriptDir  = if ($AppDir) { $AppDir } else { Split-Path -Parent $ScriptPath }
 if (-not $DataDir) { $DataDir = $ScriptDir }
 try { if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null } } catch { $DataDir = $ScriptDir }
 $AppName    = 'PC Inspecteur'
-$AppVersion = '1.3'
+$AppVersion = '1.4'
 
 # ---------------------------------------------------------------------------
 #  Élévation administrateur + mode STA (obligatoire pour WPF)
@@ -1046,6 +1046,145 @@ function Install-WinUpdates {
     [pscustomobject]@{ Text = ($lines -join "`n"); Reboot = [bool]$r.RebootRequired }
 }
 
+
+# ---------------------------------------------------------------- Sécurité et programmes (aussi utilisés en arrière-plan)
+function Split-CommandLine {
+    param([string]$Cmd)
+    $Cmd = [Environment]::ExpandEnvironmentVariables($Cmd.Trim())
+    if ($Cmd -match '^"([^"]+)"\s*(.*)$') { return @($matches[1], $matches[2]) }
+    if ($Cmd -match '^(.+?\.(exe|com|bat|cmd))\s*(.*)$') { return @($matches[1], $matches[3]) }
+    @($Cmd, '')
+}
+
+function Get-SecurityState {
+    $o = [ordered]@{ Defender = $false; Mode = ''; RealTime = $null; SigDate = $null; SigVer = ''; Pua = $null; Others = @(); Excl = @(); Error = '' }
+    try {
+        $s = Get-MpComputerStatus -ErrorAction Stop
+        $o.Defender = [bool]$s.AntivirusEnabled; $o.Mode = "$($s.AMRunningMode)"; $o.RealTime = [bool]$s.RealTimeProtectionEnabled
+        $o.SigDate = $s.AntivirusSignatureLastUpdated; $o.SigVer = "$($s.AntivirusSignatureVersion)"
+        $o.QuickEnd = $s.QuickScanEndTime; $o.FullEnd = $s.FullScanEndTime
+        $pr = Get-MpPreference -ErrorAction Stop
+        $o.Pua = [int]$pr.PUAProtection
+        $ex = @()
+        foreach ($x in @($pr.ExclusionPath)) { if ($x -and $x -notmatch '^N/A') { $ex += [pscustomobject]@{ Kind = 'Path'; Value = $x } } }
+        foreach ($x in @($pr.ExclusionProcess)) { if ($x -and $x -notmatch '^N/A') { $ex += [pscustomobject]@{ Kind = 'Process'; Value = $x } } }
+        foreach ($x in @($pr.ExclusionExtension)) { if ($x -and $x -notmatch '^N/A') { $ex += [pscustomobject]@{ Kind = 'Extension'; Value = $x } } }
+        $o.Excl = $ex
+    } catch { $o.Error = $_.Exception.Message }
+    try { $o.Others = @(Get-SafeCim -Class AntiVirusProduct -Namespace 'root/SecurityCenter2' | Where-Object { $_.displayName -notmatch 'Windows Defender|Microsoft Defender' } | ForEach-Object { $_.displayName }) } catch { }
+    [pscustomobject]$o
+}
+
+function Get-ThreatList {
+    $rows = New-Object System.Collections.ArrayList
+    try {
+        $names = @{}
+        foreach ($t in @(Get-MpThreat -ErrorAction Stop)) { $names["$($t.ThreatID)"] = $t }
+        $status = @{ 0 = 'Inconnu'; 1 = 'Détectée'; 2 = 'Nettoyée'; 3 = 'En quarantaine'; 4 = 'Supprimée'; 5 = 'Autorisée'; 6 = 'Bloquée'; 102 = 'Échec de la quarantaine'; 103 = 'Échec de la suppression'; 104 = 'Échec de l''autorisation'; 105 = 'Abandonnée'; 107 = 'Échec du blocage' }
+        $sev = @{ 0 = 'Inconnu'; 1 = 'Faible'; 2 = 'Moyen'; 4 = 'Élevé'; 5 = 'Grave' }
+        foreach ($d in @(Get-MpThreatDetection -ErrorAction Stop | Where-Object { $_.InitialDetectionTime -gt (Get-Date).AddDays(-90) } | Sort-Object InitialDetectionTime -Descending)) {
+            $t = $names["$($d.ThreatID)"]
+            $st = [int]$d.ThreatStatusID
+            $active = $st -in 1, 102, 103, 105, 107
+            $g = if ($active) { 'Critique' } elseif ($st -eq 5) { 'Avertissement' } else { 'OK' }
+            [void]$rows.Add([pscustomobject]@{ Icone = $SevIcon[$g]; Gravite = $g; Menace = $(if ($t) { $t.ThreatName } else { "ID $($d.ThreatID)" })
+                Niveau = $(if ($t) { $sev[[int]$t.SeverityID] } else { '' }); Etat = $status[$st]
+                Fichier = (@($d.Resources) | ForEach-Object { "$_" -replace '^\w+:_', '' }) -join "`n"; Date = $d.InitialDetectionTime.ToString('dd/MM/yyyy HH:mm') })
+        }
+    } catch { }
+    @($rows)
+}
+
+$LolBins = 'powershell', 'pwsh', 'cmd', 'wscript', 'cscript', 'mshta', 'rundll32', 'regsvr32', 'certutil', 'bitsadmin', 'msiexec'
+
+function Test-SuspectCommand {
+    param([string]$Exe, [string]$ArgsText)
+    $why = New-Object System.Collections.Generic.List[string]
+    $sev = 0
+    $exeX = [Environment]::ExpandEnvironmentVariables("$Exe".Trim('"'))
+    $base = [IO.Path]::GetFileNameWithoutExtension($exeX).ToLower()
+    if ($LolBins -contains $base) {
+        if ("$ArgsText" -match '(?i)http[s]?://|-enc|encodedcommand|frombase64|downloadstring|iex|invoke-expression|\.(vbs|js|jse|hta|ps1)\b|javascript:|scrobj') { $why.Add("outil Windows ($base) lancé avec un script ou une adresse Internet : méthode typique des malwares"); $sev = 2 }
+        elseif ($base -in 'mshta', 'regsvr32', 'certutil', 'bitsadmin') { $why.Add("outil Windows ($base) au démarrage : inhabituel"); $sev = [math]::Max($sev, 1) }
+        return [pscustomobject]@{ Sev = $sev; Why = ($why -join ' ; ') }
+    }
+    if (-not $exeX) { return [pscustomobject]@{ Sev = 0; Why = '' } }
+    if (-not [IO.Path]::IsPathRooted($exeX)) { $c = Get-Command $exeX -ErrorAction SilentlyContinue; if ($c) { $exeX = $c.Source } }
+    if (-not (Test-Path -LiteralPath $exeX)) { return [pscustomobject]@{ Sev = 1; Why = 'fichier introuvable (entrée orpheline d''un programme supprimé, ou malware déjà retiré)' } }
+    if ($exeX -match '(?i)\\AppData\\Local\\Temp\\|\\Windows\\Temp\\|\\Downloads\\|\\Téléchargements\\|\\Users\\Public\\|^[A-Z]:\\ProgramData\\[^\\]+\.(exe|dll|bat|cmd|vbs|js)$|\\AppData\\Roaming\\[^\\]+\.(exe|dll|bat|cmd|vbs|js)$') { $why.Add('programme placé dans un dossier temporaire ou inhabituel'); $sev = 1 }
+    $sig = $null; try { $sig = Get-AuthenticodeSignature -LiteralPath $exeX -ErrorAction Stop } catch { }
+    if ($sig -and $sig.Status -eq 'HashMismatch') { $why.Add('signature numérique corrompue (fichier modifié)'); $sev = 2 }
+    elseif ($sig -and $sig.Status -ne 'Valid') { $why.Add('programme non signé par son éditeur'); if ($sev -ge 1) { $sev = 2 } elseif ($exeX -match '(?i)\\AppData\\') { $sev = 1 } }
+    [pscustomobject]@{ Sev = $sev; Why = ($why -join ' ; ') }
+}
+
+function Get-SuspectReport {
+    $rows = New-Object System.Collections.ArrayList
+    function Add-Sus($sev, $type, $elem, $why, $cmd, $action, $data, $file) {
+        $g = switch ($sev) { 2 { 'Critique' } 1 { 'Avertissement' } default { 'Info' } }
+        [void]$rows.Add([pscustomobject]@{ Icone = $SevIcon[$g]; Gravite = $g; Type = $type; Element = $elem; Raison = $why; Commande = $cmd; Action = $action; Data = $data; Fichier = $file })
+    }
+    # 1. Programmes lancés au démarrage (registre)
+    foreach ($rk in 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce',
+                    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce',
+                    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run') {
+        $k = Get-ItemProperty $rk -ErrorAction SilentlyContinue
+        if (-not $k) { continue }
+        foreach ($p in $k.PSObject.Properties) {
+            if ($p.Name -like 'PS*') { continue }
+            $cmd = "$($p.Value)"; $parts = Split-CommandLine $cmd
+            $t = Test-SuspectCommand $parts[0] $parts[1]
+            if ($t.Sev -gt 0) { Add-Sus $t.Sev 'Démarrage (registre)' $p.Name $t.Why $cmd 'runkey' @{ Key = $rk; Name = $p.Name } $parts[0] }
+        }
+    }
+    # 2. Dossiers Démarrage
+    $sh = New-Object -ComObject WScript.Shell
+    foreach ($sf in @([Environment]::GetFolderPath('Startup'), [Environment]::GetFolderPath('CommonStartup'))) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $sf -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' })) {
+            $exe = $f.FullName; $arg = ''
+            if ($f.Extension -eq '.lnk') { try { $l = $sh.CreateShortcut($f.FullName); $exe = $l.TargetPath; $arg = $l.Arguments } catch { } }
+            $t = Test-SuspectCommand $exe $arg
+            if ($f.Extension -match '\.(vbs|js|jse|bat|cmd|ps1|hta)$') { $t = [pscustomobject]@{ Sev = 2; Why = 'script lancé automatiquement au démarrage' } }
+            if ($t.Sev -gt 0) { Add-Sus $t.Sev 'Dossier Démarrage' $f.Name $t.Why "$exe $arg".Trim() 'startup' @{ File = $f.FullName } $exe }
+        }
+    }
+    # 3. Tâches planifiées hors Microsoft
+    foreach ($task in @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskPath -notlike '\Microsoft\*' -and $_.State -ne 'Disabled' })) {
+        foreach ($act in @($task.Actions)) {
+            if (-not $act.Execute) { continue }
+            $t = Test-SuspectCommand $act.Execute $act.Arguments
+            if ($t.Sev -gt 0) { Add-Sus $t.Sev 'Tâche planifiée' "$($task.TaskPath)$($task.TaskName)" $t.Why "$($act.Execute) $($act.Arguments)".Trim() 'task' @{ Path = $task.TaskPath; Name = $task.TaskName } ([Environment]::ExpandEnvironmentVariables("$($act.Execute)".Trim('"'))) }
+        }
+    }
+    # 4. Fichier hosts
+    $hosts = Join-Path $env:windir 'System32\drivers\etc\hosts'
+    $hl = @(Get-Content $hosts -ErrorAction SilentlyContinue | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^#' -and $_ -notmatch '^(127\.0\.0\.1|::1)\s+localhost$' })
+    if ($hl.Count) { Add-Sus 1 'Fichier hosts' "$($hl.Count) redirection(s) de sites" 'des adresses de sites sont redirigées : peut bloquer l''antivirus ou les mises à jour, ou rediriger vers de faux sites (sauf si vous l''avez fait vous-même, par exemple un bloqueur de publicités)' (($hl | Select-Object -First 5) -join ' | ') 'hosts' @{} $hosts }
+    # 5. Proxy
+    $is = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+    if ($is -and ($is.ProxyEnable -eq 1 -or $is.AutoConfigURL)) { Add-Sus 1 'Proxy Internet' $(if ($is.AutoConfigURL) { $is.AutoConfigURL } else { $is.ProxyServer }) 'le trafic Internet passe par un proxy : normal en entreprise, sinon typique des adwares qui espionnent la navigation' "$($is.ProxyServer) $($is.AutoConfigURL)".Trim() 'proxy' @{} '' }
+    # 6. Stratégies imposées aux navigateurs (« Géré par votre organisation »)
+    foreach ($bp in @(@{ N = 'Google Chrome'; K = 'SOFTWARE\Policies\Google\Chrome' }, @{ N = 'Microsoft Edge'; K = 'SOFTWARE\Policies\Microsoft\Edge' }, @{ N = 'Firefox'; K = 'SOFTWARE\Policies\Mozilla\Firefox' })) {
+        foreach ($hive in 'HKLM:', 'HKCU:') {
+            $kp = "$hive\$($bp.K)"
+            if (-not (Test-Path $kp)) { continue }
+            $vals = @((Get-Item $kp).GetValueNames()) + @(Get-ChildItem $kp -ErrorAction SilentlyContinue | ForEach-Object { $_.PSChildName })
+            $bad = @($vals | Where-Object { $_ -match 'ExtensionInstallForcelist|ExtensionSettings|HomepageLocation|RestoreOnStartupURLs|NewTabPageLocation|DefaultSearchProvider|Proxy|Extensions' })
+            if ($bad.Count) { Add-Sus 1 'Stratégie navigateur' "$($bp.N) « géré par votre organisation »" 'extensions, page d''accueil ou moteur de recherche imposés : typique des adwares et pirates de navigateur (sauf PC d''entreprise ou contrôle parental)' ($bad -join ', ') 'policy' @{ Key = $kp } '' }
+        }
+    }
+    # 7. Exclusions de l'antivirus
+    try {
+        $pr = Get-MpPreference -ErrorAction Stop
+        foreach ($x in @(@($pr.ExclusionPath | ForEach-Object { @{ K = 'Path'; V = $_ } }) + @($pr.ExclusionProcess | ForEach-Object { @{ K = 'Process'; V = $_ } }) + @($pr.ExclusionExtension | ForEach-Object { @{ K = 'Extension'; V = $_ } }))) {
+            if (-not $x.V -or "$($x.V)" -match '^N/A') { continue }
+            $sv = if ("$($x.V)" -match '(?i)^[A-Z]:\\?$|\\Users\\?$|\\AppData|\\Temp|\\Windows\\?$|^\.?(exe|dll|ps1|bat|vbs)$') { 2 } else { 1 }
+            Add-Sus $sv 'Exclusion antivirus' "$($x.V)" 'élément exclu de l''analyse antivirus : les malwares en ajoutent pour se cacher (sauf si vous l''avez ajouté vous-même, par exemple pour un jeu)' "Exclusion de type $($x.K)" 'exclusion' @{ Kind = $x.K; Value = $x.V } ''
+        }
+    } catch { }
+    @($rows | Sort-Object { $SevOrder[$_.Gravite] }, Type)
+}
+
 } # fin $CoreScript
 
 . $CoreScript
@@ -1627,6 +1766,135 @@ function New-Builds {
               <DataGridTextColumn Header="Mise à jour" Binding="{Binding Titre}" Width="3*" ElementStyle="{StaticResource Wrap}"/>
               <DataGridTextColumn Header="Catégorie" Binding="{Binding Categorie}" Width="*" ElementStyle="{StaticResource Wrap}"/>
               <DataGridTextColumn Header="Taille" Binding="{Binding Taille}" Width="80"/>
+            </DataGrid.Columns>
+          </DataGrid>
+        </Grid>
+      </TabItem>
+
+      <!-- ================= ESPACE DISQUE ================= -->
+      <TabItem Header="  Espace disque  ">
+        <DockPanel>
+          <WrapPanel DockPanel.Dock="Top">
+            <TextBlock Text="Lecteur :" Style="{StaticResource Label}"/>
+            <ComboBox x:Name="CmbDrive" Width="230"/>
+            <Button x:Name="BtnDiskScan" Content="Analyser le lecteur"/>
+            <Button x:Name="BtnDiskFolder" Content="Analyser un dossier…" Background="#64748B"/>
+            <Button x:Name="BtnDiskUp" Content="⬆ Dossier parent" Background="#64748B"/>
+            <Button x:Name="BtnDiskOpen" Content="Ouvrir dans l'Explorateur" Background="#64748B"/>
+            <Button x:Name="BtnDiskDelete" Content="Mettre à la corbeille" Background="#B91C1C"/>
+          </WrapPanel>
+          <TextBlock x:Name="TxtDiskPath" DockPanel.Dock="Top" Margin="6" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap" Text="Choisir un lecteur puis « Analyser le lecteur » (quelques secondes à quelques minutes selon la taille)."/>
+          <TextBlock DockPanel.Dock="Bottom" Margin="6,2" Foreground="#64748B" TextWrapping="Wrap"
+            Text="Double-cliquer sur un dossier pour voir son contenu. La colonne Conseil indique ce qui peut être supprimé sans risque. Les dossiers de Windows et des programmes sont protégés contre la suppression : désinstaller le programme dans l'onglet Programmes."/>
+          <Grid>
+            <Grid.ColumnDefinitions><ColumnDefinition Width="3*"/><ColumnDefinition Width="2*"/></Grid.ColumnDefinitions>
+            <DockPanel Grid.Column="0">
+              <TextBlock DockPanel.Dock="Top" Text="Contenu du dossier (du plus gros au plus petit)" FontWeight="SemiBold" Margin="6,2"/>
+              <DataGrid x:Name="GridDisk">
+                <DataGrid.Columns>
+                  <DataGridTextColumn Header="" Binding="{Binding Icone}" Width="30" ElementStyle="{StaticResource Center}"/>
+                  <DataGridTextColumn Header="Nom" Binding="{Binding Nom}" Width="2*" ElementStyle="{StaticResource Wrap}"/>
+                  <DataGridTextColumn Header="Taille" Binding="{Binding Taille}" Width="80"/>
+                  <DataGridTemplateColumn Header="%" Width="90">
+                    <DataGridTemplateColumn.CellTemplate>
+                      <DataTemplate><ProgressBar Value="{Binding Pct}" Maximum="100" Height="12" Margin="2" Foreground="#2563EB"/></DataTemplate>
+                    </DataGridTemplateColumn.CellTemplate>
+                  </DataGridTemplateColumn>
+                  <DataGridTextColumn Header="Fichiers" Binding="{Binding Nb}" Width="70"/>
+                  <DataGridTextColumn Header="Modifié" Binding="{Binding Modifie}" Width="80"/>
+                  <DataGridTextColumn Header="Conseil" Binding="{Binding Conseil}" Width="2*" ElementStyle="{StaticResource Wrap}"/>
+                </DataGrid.Columns>
+              </DataGrid>
+            </DockPanel>
+            <DockPanel Grid.Column="1">
+              <TextBlock DockPanel.Dock="Top" Text="Plus gros fichiers (100 Mo et plus)" FontWeight="SemiBold" Margin="6,2"/>
+              <DataGrid x:Name="GridBigFiles">
+                <DataGrid.Columns>
+                  <DataGridTextColumn Header="Fichier" Binding="{Binding Nom}" Width="*" ElementStyle="{StaticResource Wrap}"/>
+                  <DataGridTextColumn Header="Taille" Binding="{Binding Taille}" Width="75"/>
+                  <DataGridTextColumn Header="Dossier" Binding="{Binding Dossier}" Width="*" ElementStyle="{StaticResource Wrap}"/>
+                </DataGrid.Columns>
+              </DataGrid>
+            </DockPanel>
+          </Grid>
+        </DockPanel>
+      </TabItem>
+
+      <!-- ================= PROGRAMMES ================= -->
+      <TabItem Header="  Programmes  ">
+        <DockPanel>
+          <WrapPanel DockPanel.Dock="Top">
+            <Button x:Name="BtnProgList" Content="Actualiser la liste"/>
+            <TextBlock Text="Rechercher :" Style="{StaticResource Label}"/>
+            <TextBox x:Name="TxtProgSearch" Width="220"/>
+            <Button x:Name="BtnProgUninstall" Content="🗑 Désinstaller proprement" Background="#B91C1C"/>
+            <Button x:Name="BtnProgLeftovers" Content="Chercher les restes" Background="#64748B"/>
+            <Button x:Name="BtnProgSettings" Content="Applications (Paramètres Windows)" Background="#64748B"/>
+          </WrapPanel>
+          <TextBlock x:Name="TxtProg" DockPanel.Dock="Top" Margin="6" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap"/>
+          <TextBlock DockPanel.Dock="Bottom" Margin="6,2" Foreground="#64748B" TextWrapping="Wrap"
+            Text="Désinstaller proprement : point de restauration, programme de désinstallation de l'éditeur, puis recherche des restes (dossiers, raccourcis, clés de registre). Les restes sont proposés un par un : les dossiers vont à la corbeille et les clés de registre sont sauvegardées (fichier .reg) avant suppression."/>
+          <DataGrid x:Name="GridProgs" SelectionMode="Single">
+            <DataGrid.Columns>
+              <DataGridTextColumn Header="Programme" Binding="{Binding Nom}" Width="2*" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Éditeur" Binding="{Binding Editeur}" Width="*" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Version" Binding="{Binding Version}" Width="110"/>
+              <DataGridTextColumn Header="Installé le" Binding="{Binding Installe}" Width="85"/>
+              <DataGridTextColumn Header="Taille" Binding="{Binding Taille}" Width="75"/>
+              <DataGridTextColumn Header="Remarque" Binding="{Binding Remarque}" Width="*" ElementStyle="{StaticResource Wrap}"/>
+            </DataGrid.Columns>
+          </DataGrid>
+        </DockPanel>
+      </TabItem>
+
+      <!-- ================= SÉCURITÉ ================= -->
+      <TabItem Header="  Sécurité  ">
+        <Grid>
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="1.3*"/>
+          </Grid.RowDefinitions>
+          <TextBlock Grid.Row="0" x:Name="TxtSecStatus" Margin="6" FontSize="14" TextWrapping="Wrap" Text="État de la protection : analyse en cours…"/>
+          <WrapPanel Grid.Row="1">
+            <Button x:Name="BtnSecUpdate" Content="Mettre à jour la base antivirus"/>
+            <Button x:Name="BtnSecQuick" Content="Analyse rapide" Background="#16A34A"/>
+            <Button x:Name="BtnSecFull" Content="Analyse complète" Background="#16A34A"/>
+            <Button x:Name="BtnSecFolder" Content="Analyser un dossier…" Background="#16A34A"/>
+            <Button x:Name="BtnSecOffline" Content="Analyse hors ligne (rootkits)" Background="#B45309"/>
+            <Button x:Name="BtnSecPua" Content="Bloquer les adwares (PUA)" Background="#7C3AED"/>
+            <Button x:Name="BtnSecMsert" Content="Microsoft Safety Scanner" Background="#64748B"/>
+            <Button x:Name="BtnSecWin" Content="Sécurité Windows" Background="#64748B"/>
+          </WrapPanel>
+          <DockPanel Grid.Row="2">
+            <Button x:Name="BtnThreatRemove" DockPanel.Dock="Right" Content="Supprimer les menaces actives" Background="#B91C1C"/>
+            <TextBlock x:Name="TxtThreats" Margin="6,4" FontWeight="SemiBold" VerticalAlignment="Center" TextWrapping="Wrap" Text="Menaces détectées par l'antivirus (90 derniers jours)"/>
+          </DockPanel>
+          <DataGrid Grid.Row="3" x:Name="GridThreats">
+            <DataGrid.Columns>
+              <DataGridTextColumn Header="" Binding="{Binding Icone}" Width="30" ElementStyle="{StaticResource Center}"/>
+              <DataGridTextColumn Header="Menace" Binding="{Binding Menace}" Width="*" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Niveau" Binding="{Binding Niveau}" Width="85"/>
+              <DataGridTextColumn Header="État" Binding="{Binding Etat}" Width="140" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Fichier" Binding="{Binding Fichier}" Width="2*" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Date" Binding="{Binding Date}" Width="110"/>
+            </DataGrid.Columns>
+          </DataGrid>
+          <WrapPanel Grid.Row="4" Margin="0,6,0,0">
+            <Button x:Name="BtnSusScan" Content="Rechercher les points suspects" Background="#0F766E"/>
+            <Button x:Name="BtnSusDisable" Content="Désactiver / corriger la sélection" Background="#B91C1C"/>
+            <Button x:Name="BtnSusOpen" Content="Ouvrir l'emplacement" Background="#64748B"/>
+            <Button x:Name="BtnSusVT" Content="Vérifier sur VirusTotal" Background="#64748B"/>
+            <Button x:Name="BtnSusWeb" Content="Rechercher sur le web" Background="#64748B"/>
+          </WrapPanel>
+          <TextBlock Grid.Row="5" x:Name="TxtSuspects" Margin="6,2" FontWeight="SemiBold" TextWrapping="Wrap"
+            Text="Points suspects : programmes au démarrage, tâches planifiées, réglages du navigateur, fichier hosts, proxy, exclusions de l'antivirus (méthodes typiques des adwares et malwares)."/>
+          <DataGrid Grid.Row="6" x:Name="GridSuspects">
+            <DataGrid.Columns>
+              <DataGridTextColumn Header="" Binding="{Binding Icone}" Width="30" ElementStyle="{StaticResource Center}"/>
+              <DataGridTextColumn Header="Type" Binding="{Binding Type}" Width="120" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Élément" Binding="{Binding Element}" Width="*" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Pourquoi c'est suspect" Binding="{Binding Raison}" Width="1.3*" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Commande / fichier" Binding="{Binding Commande}" Width="1.3*" ElementStyle="{StaticResource Wrap}"/>
             </DataGrid.Columns>
           </DataGrid>
         </Grid>
@@ -2402,6 +2670,611 @@ $Ui.BtnCopyBuild.Add_Click({
 })
 $Ui.BtnOpenDb.Add_Click({ if ($script:DbDirty) { [void](Save-Db) }; if (Test-Path $DbPath) { Start-Process notepad.exe -ArgumentList "`"$DbPath`"" } })
 
+# ===========================================================================
+#  ESPACE DISQUE
+# ===========================================================================
+$script:Disk = $null      # résultat de la dernière analyse : Root, Sizes, Counts, Big
+$script:DiskCur = $null   # dossier affiché
+$script:DiskLastGrid = $null
+
+$DiskAdvice = @(
+    @{ P = '^[A-Z]:\\Windows\.old$'; T = 'Ancienne installation de Windows : à supprimer avec le Nettoyage de disque (« Nettoyer les fichiers système » > « Installation(s) précédente(s) de Windows »).' }
+    @{ P = '\\hiberfil\.sys$'; T = 'Fichier de veille prolongée. Pour le supprimer : désactiver la veille prolongée (commande powercfg /h off). Ne pas l''effacer à la main.' }
+    @{ P = '\\(pagefile|swapfile)\.sys$'; T = 'Mémoire virtuelle de Windows : ne pas supprimer.' }
+    @{ P = '\\Windows\\WinSxS$'; T = 'Composants de Windows : ne pas supprimer. Réduire avec « Nettoyer les anciennes mises à jour » (onglet Réparations).' }
+    @{ P = '\\Windows\\SoftwareDistribution$'; T = 'Cache de Windows Update : se vide avec « Réinitialiser Windows Update » (onglet Réparations).' }
+    @{ P = '\\Windows\\Installer$'; T = 'Fichiers d''installation des programmes : ne jamais supprimer à la main.' }
+    @{ P = '\\Windows$'; T = 'Dossier de Windows : ne rien supprimer à la main. Utiliser l''onglet Réparations (nettoyages).' }
+    @{ P = '\\\$Recycle\.Bin$'; T = 'Corbeille : la vider pour récupérer cet espace.' }
+    @{ P = '\\System Volume Information$'; T = 'Points de restauration et index : réduire l''espace dans Protection du système (Propriétés système).' }
+    @{ P = '\\(Downloads|Téléchargements)$'; T = 'Téléchargements : trier et supprimer les anciens installeurs et fichiers.' }
+    @{ P = '\\(AppData\\Local\\Temp|Windows\\Temp)$'; T = 'Fichiers temporaires : « Nettoyer les fichiers temporaires » (onglet Réparations).' }
+    @{ P = '\\Program Files( \(x86\))?$'; T = 'Programmes installés : désinstaller ceux qui ne servent plus (onglet Programmes).' }
+    @{ P = '\\NVIDIA Corporation\\Installer2$'; T = 'Anciens installeurs de pilotes NVIDIA : supprimables (le pilote actuel n''en a pas besoin).' }
+    @{ P = '\\(\.cache|Cache|Code Cache|GPUCache|cache2)$'; T = 'Cache : supprimable, il se recrée au besoin (fermer d''abord le programme concerné).' }
+    @{ P = '\\steamapps$'; T = 'Jeux Steam : désinstaller les jeux depuis Steam.' }
+    @{ P = '\\(OneDrive[^\\]*)$'; T = 'OneDrive : libérer de l''espace avec « Libérer de l''espace » (clic droit) plutôt que supprimer.' }
+    @{ P = '\.(iso|img)$'; T = 'Image disque : souvent un ancien installeur, supprimable si plus utile.' }
+    @{ P = '\.(zip|7z|rar)$'; T = 'Archive : supprimable si son contenu a déjà été extrait.' }
+)
+function Get-DiskAdvice { param([string]$Path) foreach ($a in $DiskAdvice) { if ($Path -match $a.P) { return $a.T } }; '' }
+
+function Test-ProtectedPath {
+    param([string]$Path)
+    $p = $Path.TrimEnd('\')
+    if ($p -match '^[A-Z]:$') { return $true }
+    $prot = @($env:windir, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, $env:USERPROFILE, (Split-Path $env:USERPROFILE),
+              (Join-Path $env:USERPROFILE 'AppData'), $env:APPDATA, $env:LOCALAPPDATA) | Where-Object { $_ }
+    foreach ($x in $prot) { if ($p -ieq $x.TrimEnd('\')) { return $true } }
+    if ($p -like "$env:windir\*") { return $true }
+    if ($p -like "$env:ProgramFiles\*" -or ($env:ProgramFiles -and ${env:ProgramFiles(x86)} -and $p -like "${env:ProgramFiles(x86)}\*")) { return $true }
+    if ($p -match '\\(pagefile|swapfile|hiberfil)\.sys$|\\System Volume Information|\\\$Recycle\.Bin$') { return $true }
+    $false
+}
+
+function Initialize-DiskTab {
+    $items = @(Get-SafeCim Win32_LogicalDisk -Filter 'DriveType=3 OR DriveType=2' | Where-Object { $_.Size } | ForEach-Object {
+        "$($_.DeviceID)\  $(if ($_.VolumeName) { $_.VolumeName } else { 'Disque' })  ($(Format-Size $_.FreeSpace) libres sur $(Format-Size $_.Size))" })
+    $Ui.CmbDrive.ItemsSource = $items
+    $sys = $items | Where-Object { $_ -like "$env:SystemDrive*" } | Select-Object -First 1
+    $Ui.CmbDrive.SelectedItem = $(if ($sys) { $sys } else { $items | Select-Object -First 1 })
+}
+
+function Start-DiskScan {
+    param([string]$Root)
+    if (-not $Root -or -not (Test-Path -LiteralPath $Root)) { return }
+    foreach ($b in 'BtnDiskScan', 'BtnDiskFolder') { $Ui[$b].IsEnabled = $false }
+    $Ui.TxtDiskPath.Text = "Analyse de $Root en cours… (de quelques secondes à quelques minutes pour un disque entier)"
+    Start-Background -Status "Analyse de l'espace disque : $Root…" -Arg $Root -Work {
+        $sizes = @{}; $counts = @{}
+        $big = New-Object System.Collections.Generic.List[object]
+        function Measure-Dir([IO.DirectoryInfo]$d) {
+            $t = [long]0; $n = 0
+            try { foreach ($f in $d.EnumerateFiles()) { $t += $f.Length; $n++; if ($f.Length -ge 100MB) { $big.Add([pscustomobject]@{ Nom = $f.Name; Chemin = $f.FullName; Octets = $f.Length; Dossier = $f.DirectoryName; Taille = (Format-Size $f.Length) }) } } } catch { }
+            try {
+                foreach ($s in $d.EnumerateDirectories()) {
+                    if ($s.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                    $r = Measure-Dir $s; $t += $r[0]; $n += $r[1]
+                }
+            } catch { }
+            $sizes[$d.FullName.TrimEnd('\')] = $t; $counts[$d.FullName.TrimEnd('\')] = $n
+            , @($t, $n)
+        }
+        $root = New-Object IO.DirectoryInfo $JobArg
+        [void](Measure-Dir $root)
+        [pscustomobject]@{ Root = $root.FullName.TrimEnd('\'); Sizes = $sizes; Counts = $counts
+            Big = @($big | Sort-Object Octets -Descending | Select-Object -First 200) }
+    } -OnDone {
+        param($r)
+        foreach ($b in 'BtnDiskScan', 'BtnDiskFolder') { $Ui[$b].IsEnabled = $true }
+        if (-not $r) { $Ui.TxtDiskPath.Text = 'Analyse impossible.'; return }
+        $script:Disk = $r
+        $Ui.GridBigFiles.ItemsSource = @($r.Big)
+        Show-DiskFolder $r.Root
+        Set-Status "Analyse de l'espace terminée : $(Format-Size $r.Sizes[$r.Root]) dans $($r.Root)."
+    }
+}
+
+function Show-DiskFolder {
+    param([string]$Path)
+    if (-not $script:Disk) { return }
+    $Path = $Path.TrimEnd('\')
+    $script:DiskCur = $Path
+    $total = [double]$script:Disk.Sizes[$Path]
+    $rows = New-Object System.Collections.ArrayList
+    $dir = New-Object IO.DirectoryInfo ($Path + '\')
+    try {
+        foreach ($s in $dir.EnumerateDirectories()) {
+            $k = $s.FullName.TrimEnd('\')
+            $sz = if ($script:Disk.Sizes.ContainsKey($k)) { [double]$script:Disk.Sizes[$k] } else { -1 }
+            [void]$rows.Add([pscustomobject]@{ Icone = '📁'; Nom = $s.Name; Chemin = $k; Dossier = $true; Octets = $sz
+                Taille = $(if ($sz -ge 0) { Format-Size $sz } else { '?' }); Pct = $(if ($total -gt 0 -and $sz -gt 0) { [math]::Round(100 * $sz / $total, 1) } else { 0 })
+                Nb = $(if ($script:Disk.Counts.ContainsKey($k)) { $script:Disk.Counts[$k] } else { '' }); Modifie = $s.LastWriteTime.ToString('dd/MM/yyyy')
+                Conseil = $(if ($s.Attributes -band [IO.FileAttributes]::ReparsePoint) { 'Lien vers un autre dossier (non compté).' } elseif ($sz -lt 0) { 'Accès refusé ou non analysé.' } else { Get-DiskAdvice $k }) })
+        }
+    } catch { }
+    try {
+        foreach ($f in $dir.EnumerateFiles()) {
+            [void]$rows.Add([pscustomobject]@{ Icone = '📄'; Nom = $f.Name; Chemin = $f.FullName; Dossier = $false; Octets = [double]$f.Length
+                Taille = (Format-Size $f.Length); Pct = $(if ($total -gt 0) { [math]::Round(100 * $f.Length / $total, 1) } else { 0 }); Nb = ''
+                Modifie = $f.LastWriteTime.ToString('dd/MM/yyyy'); Conseil = (Get-DiskAdvice $f.FullName) })
+        }
+    } catch { }
+    $Ui.GridDisk.ItemsSource = @($rows | Sort-Object Octets -Descending)
+    $Ui.TxtDiskPath.Text = "$Path   —   $(Format-Size $total) ($($script:Disk.Counts[$Path]) fichiers)"
+    $Ui.BtnDiskUp.IsEnabled = ($Path -ne $script:Disk.Root -and $Path.Length -gt $script:Disk.Root.Length)
+}
+
+function Remove-DiskItems {
+    $grid = if ($script:DiskLastGrid) { $script:DiskLastGrid } else { $Ui.GridDisk }
+    $sel = @($grid.SelectedItems)
+    if (-not $sel.Count) { [void][System.Windows.MessageBox]::Show('Sélectionner d''abord un ou plusieurs dossiers ou fichiers.', $AppName); return }
+    $blocked = @($sel | Where-Object { Test-ProtectedPath $_.Chemin })
+    if ($blocked.Count) {
+        [void][System.Windows.MessageBox]::Show("Suppression bloquée pour protéger Windows et les programmes :`n`n$(($blocked | ForEach-Object { $_.Chemin }) -join "`n")`n`nPour un programme : onglet Programmes > Désinstaller proprement. Pour les fichiers système : onglet Réparations (nettoyages).", $AppName, 'OK', 'Warning'); return
+    }
+    $sum = ($sel | Measure-Object Octets -Sum).Sum
+    $a = [System.Windows.MessageBox]::Show("Mettre à la corbeille $($sel.Count) élément(s) ($(Format-Size $sum)) ?`n`n$(($sel | Select-Object -First 8 | ForEach-Object { $_.Chemin }) -join "`n")$(if ($sel.Count -gt 8) { "`n…" })`n`nSur une clé USB ou un disque sans corbeille, la suppression est définitive.", $AppName, 'YesNo', 'Warning')
+    if ("$a" -ne 'Yes') { return }
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    $ok = 0; $err = @()
+    foreach ($it in $sel) {
+        try {
+            if (Test-Path -LiteralPath $it.Chemin -PathType Container) { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($it.Chemin, 'OnlyErrorDialogs', 'SendToRecycleBin') }
+            else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($it.Chemin, 'OnlyErrorDialogs', 'SendToRecycleBin') }
+            $ok++
+            # Met à jour les tailles des dossiers parents
+            $p = Split-Path $it.Chemin
+            while ($p -and $script:Disk.Sizes.ContainsKey($p.TrimEnd('\'))) { $script:Disk.Sizes[$p.TrimEnd('\')] -= [long][math]::Max(0, $it.Octets); $p = Split-Path $p }
+            [void]$script:Disk.Sizes.Remove($it.Chemin.TrimEnd('\'))
+        } catch { $err += "$($it.Chemin) : $($_.Exception.Message)" }
+    }
+    $script:Disk.Big = @($script:Disk.Big | Where-Object { Test-Path -LiteralPath $_.Chemin })
+    $Ui.GridBigFiles.ItemsSource = @($script:Disk.Big)
+    Show-DiskFolder $script:DiskCur
+    Set-Status "$ok élément(s) mis à la corbeille."
+    if ($err.Count) { [void][System.Windows.MessageBox]::Show("Certains éléments n'ont pas pu être supprimés (fichier ouvert ou accès refusé) :`n`n$($err -join "`n")", $AppName) }
+}
+
+$Ui.BtnDiskScan.Add_Click({ $d = "$($Ui.CmbDrive.SelectedItem)"; if ($d) { Start-DiskScan ($d.Substring(0, 3)) } })
+$Ui.BtnDiskFolder.Add_Click({
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.Description = 'Dossier à analyser'
+    if ($dlg.ShowDialog() -eq 'OK') { Start-DiskScan $dlg.SelectedPath }
+})
+$Ui.BtnDiskUp.Add_Click({ if ($script:DiskCur) { $p = Split-Path $script:DiskCur; if ($p) { Show-DiskFolder $p } } })
+$Ui.BtnDiskOpen.Add_Click({
+    $it = $(if ($script:DiskLastGrid) { $script:DiskLastGrid.SelectedItem } else { $null })
+    if ($it) { Start-Process explorer.exe -ArgumentList "/select,`"$($it.Chemin)`"" } elseif ($script:DiskCur) { Start-Process explorer.exe -ArgumentList "`"$($script:DiskCur)\`"" }
+})
+$Ui.BtnDiskDelete.Add_Click({ Remove-DiskItems })
+$Ui.GridDisk.Add_GotFocus({ $script:DiskLastGrid = $Ui.GridDisk })
+$Ui.GridBigFiles.Add_GotFocus({ $script:DiskLastGrid = $Ui.GridBigFiles })
+$Ui.GridDisk.Add_MouseDoubleClick({ $it = $Ui.GridDisk.SelectedItem; if ($it -and $it.Dossier -and $it.Octets -ge 0) { Show-DiskFolder $it.Chemin } })
+$Ui.GridBigFiles.Add_MouseDoubleClick({ $it = $Ui.GridBigFiles.SelectedItem; if ($it) { Start-Process explorer.exe -ArgumentList "/select,`"$($it.Chemin)`"" } })
+Initialize-DiskTab
+
+# ===========================================================================
+#  PROGRAMMES : désinstallation propre
+# ===========================================================================
+$script:Progs = @()
+$RegBackupDir = Join-Path $env:LOCALAPPDATA 'PCInspecteur\sauvegardes-registre'
+
+function Get-InstalledPrograms {
+    $roots = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
+             'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+    $seen = @{}
+    $list = New-Object System.Collections.ArrayList
+    foreach ($root in $roots) {
+        foreach ($key in (Get-ChildItem $root -ErrorAction SilentlyContinue)) {
+            $k = Get-ItemProperty $key.PSPath -ErrorAction SilentlyContinue
+            if (-not $k -or -not $k.DisplayName -or $k.SystemComponent -eq 1 -or $k.ParentKeyName -or "$($k.ReleaseType)" -match 'Update|Hotfix') { continue }
+            $id = "$($k.DisplayName)|$($k.DisplayVersion)"
+            if ($seen.ContainsKey($id)) { continue }; $seen[$id] = 1
+            $date = $null
+            if ("$($k.InstallDate)" -match '^(\d{4})(\d{2})(\d{2})$') { try { $date = Get-Date -Year $matches[1] -Month $matches[2] -Day $matches[3] } catch { } }
+            $octets = if ($k.EstimatedSize) { [double]$k.EstimatedSize * 1KB } else { 0 }
+            $rem = ''
+            if (-not $k.UninstallString) { $rem = 'Pas de programme de désinstallation : entrée orpheline (« Chercher les restes » la supprime).' }
+            elseif ($k.InstallLocation -and -not (Test-Path -LiteralPath $k.InstallLocation)) { $rem = 'Dossier d''installation introuvable : programme peut-être déjà supprimé à la main.' }
+            [void]$list.Add([pscustomobject]@{ Nom = "$($k.DisplayName)".Trim(); Editeur = "$($k.Publisher)".Trim(); Version = $k.DisplayVersion
+                Installe = $(if ($date) { $date.ToString('dd/MM/yyyy') } else { '' }); Taille = $(if ($octets) { Format-Size $octets } else { '' }); Octets = $octets
+                Emplacement = "$($k.InstallLocation)".Trim('"', ' ', '\'); Desinstall = "$($k.UninstallString)"; Cle = $key.Name; Remarque = $rem
+                Msi = ($key.PSChildName -match '^\{[0-9A-F-]{36}\}$' -and "$($k.UninstallString)" -match 'msiexec'); Guid = $key.PSChildName })
+        }
+    }
+    @($list | Sort-Object Nom)
+}
+
+function Update-ProgList {
+    $script:Progs = @(Get-InstalledPrograms)
+    Show-ProgList
+}
+
+function Show-ProgList {
+    $q = $Ui.TxtProgSearch.Text.Trim()
+    $vis = if ($q) { @($script:Progs | Where-Object { $_.Nom -like "*$q*" -or $_.Editeur -like "*$q*" }) } else { $script:Progs }
+    $Ui.GridProgs.ItemsSource = $vis
+    $Ui.TxtProg.Text = "$(@($script:Progs).Count) programmes installés$(if ($q) { " - $(@($vis).Count) affiché(s)" }) - $(Format-Size (($script:Progs | Measure-Object Octets -Sum).Sum)) au total (taille déclarée par les éditeurs)."
+}
+
+function Get-CleanName {
+    param([string]$Name)
+    $n = $Name -replace '\s*[\(\[][^\)\]]*[\)\]]', ''               # (x64), [version]…
+    $n = $n -replace '\s+(v|version\s*)?\d+([\.,]\d+)*.*$', ''       # numéro de version en fin de nom
+    $n = $n -replace '\s+(x64|x86|64-bit|32-bit|64 bits|32 bits)$', ''
+    $n.Trim(' ', '-', '_', '.')
+}
+
+function Get-CleanPublisher {
+    param([string]$Pub)
+    ($Pub -replace ',?\s+(Inc\.?|Ltd\.?|LLC|GmbH|Corporation|Corp\.?|Co\.?,? ?Ltd\.?|S\.?A\.?S?\.?|B\.V\.|AB|AG|SARL|Limited|Software|Technologies)$', '').Trim(' ', ',', '.')
+}
+
+function Find-Leftovers {
+    param($P)
+    $res = New-Object System.Collections.ArrayList
+    $name = Get-CleanName $P.Nom
+    $pub = Get-CleanPublisher $P.Editeur
+    $never = 'Microsoft', 'Windows', 'Common Files', 'Microsoft Shared', 'Internet Explorer', 'WindowsApps', 'Packages', 'Temp', 'Programs', 'Google', 'Mozilla', 'Intel', 'NVIDIA Corporation', 'AMD', 'Realtek'
+    if (-not $name -or $name.Length -lt 3 -or $never -contains $name) { return @() }
+    $others = @($script:Progs | Where-Object { $_.Cle -ne $P.Cle -and $_.Emplacement } | ForEach-Object { $_.Emplacement })
+    function Add-Folder($path, $why) {
+        if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Container)) { return }
+        $path = (Resolve-Path -LiteralPath $path).ProviderPath.TrimEnd('\')
+        if (Test-ProtectedPath $path) { return }
+        if ($res | Where-Object { $_.Chemin -ieq $path }) { return }
+        if ($others | Where-Object { $_ -and ($_.TrimEnd('\') -ieq $path -or $_ -like "$path\*") }) { return }   # utilisé par un autre programme
+        $sz = 0; try { $sz = (Get-ChildItem -LiteralPath $path -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum } catch { }
+        [void]$res.Add([pscustomobject]@{ Type = 'Dossier'; Chemin = $path; Detail = "$why - $(Format-Size $sz)" })
+    }
+    function Add-Key($path, $why) {
+        if (-not (Test-Path -LiteralPath $path)) { return }
+        if ($res | Where-Object { $_.Chemin -ieq $path }) { return }
+        [void]$res.Add([pscustomobject]@{ Type = 'Registre'; Chemin = $path; Detail = $why })
+    }
+    if ($P.Emplacement) { Add-Folder $P.Emplacement 'dossier d''installation' }
+    $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, $env:APPDATA, $env:LOCALAPPDATA, (Join-Path $env:LOCALAPPDATA 'Programs')) | Where-Object { $_ } | Select-Object -Unique
+    $names = @($name, ($name -replace '\s', '')) | Select-Object -Unique
+    foreach ($r in $roots) {
+        foreach ($n in $names) {
+            Add-Folder (Join-Path $r $n) 'données du programme'
+            if ($pub -and $pub.Length -ge 3 -and $never -notcontains $pub) {
+                Add-Folder (Join-Path (Join-Path $r $pub) $n) 'données du programme (dossier de l''éditeur)'
+                # Dossier de l'éditeur s'il ne contient plus que ce programme
+                $pd = Join-Path $r $pub
+                if (Test-Path -LiteralPath $pd) {
+                    $kids = @(Get-ChildItem -LiteralPath $pd -Force -ErrorAction SilentlyContinue)
+                    if ($kids.Count -le 1 -and (-not $kids.Count -or $kids[0].Name -ieq $n)) { Add-Folder $pd 'dossier de l''éditeur (vide une fois le programme retiré)' }
+                }
+            }
+        }
+    }
+    # Raccourcis du menu Démarrer
+    foreach ($sm in @((Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'), (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'))) {
+        foreach ($n in $names) {
+            Add-Folder (Join-Path $sm $n) 'raccourcis du menu Démarrer'
+            $lnk = Join-Path $sm "$n.lnk"
+            if (Test-Path -LiteralPath $lnk) { [void]$res.Add([pscustomobject]@{ Type = 'Raccourci'; Chemin = $lnk; Detail = 'raccourci du menu Démarrer' }) }
+        }
+    }
+    $desk = Join-Path ([Environment]::GetFolderPath('Desktop')) "$name.lnk"
+    if (Test-Path -LiteralPath $desk) { [void]$res.Add([pscustomobject]@{ Type = 'Raccourci'; Chemin = $desk; Detail = 'raccourci du Bureau' }) }
+    $pubDesk = Join-Path $env:PUBLIC "Desktop\$name.lnk"
+    if (Test-Path -LiteralPath $pubDesk) { [void]$res.Add([pscustomobject]@{ Type = 'Raccourci'; Chemin = $pubDesk; Detail = 'raccourci du Bureau (tous les utilisateurs)' }) }
+    # Registre
+    foreach ($hive in 'HKCU:\Software', 'HKLM:\SOFTWARE', 'HKLM:\SOFTWARE\WOW6432Node') {
+        foreach ($n in $names) {
+            Add-Key "$hive\$n" 'réglages du programme'
+            if ($pub -and $pub.Length -ge 3 -and $never -notcontains $pub) { Add-Key "$hive\$pub\$n" 'réglages du programme' }
+        }
+    }
+    # Entrée de désinstallation restée en place
+    $uk = 'Registry::' + $P.Cle
+    if (Test-Path -LiteralPath $uk) { Add-Key $uk 'entrée « Programmes installés » restée en place' }
+    @($res)
+}
+
+function Show-LeftoversDialog {
+    param($P, $Items)
+    $w = New-Object System.Windows.Window
+    $w.Title = "Restes de « $($P.Nom) »"; $w.Width = 820; $w.Height = 560; $w.Owner = $Window; $w.WindowStartupLocation = 'CenterOwner'
+    $w.FontFamily = 'Segoe UI'; $w.FontSize = 13; try { $w.Icon = $Window.Icon } catch { }
+    $dp = New-Object System.Windows.Controls.DockPanel; $dp.Margin = '14'
+    $t = New-Object System.Windows.Controls.TextBlock; $t.TextWrapping = 'Wrap'; $t.Margin = '0,0,0,10'
+    $t.Text = "$($Items.Count) reste(s) trouvé(s). Décocher ce qu'il faut garder. Les dossiers et raccourcis vont à la corbeille ; les clés de registre sont sauvegardées dans $RegBackupDir avant suppression (double-cliquer sur le fichier .reg pour les restaurer)."
+    [System.Windows.Controls.DockPanel]::SetDock($t, 'Top'); [void]$dp.Children.Add($t)
+    $bp = New-Object System.Windows.Controls.WrapPanel; $bp.HorizontalAlignment = 'Right'
+    [System.Windows.Controls.DockPanel]::SetDock($bp, 'Bottom')
+    $bDel = New-Object System.Windows.Controls.Button; $bDel.Content = 'Supprimer la sélection'; $bDel.Background = '#B91C1C'; $bDel.Foreground = 'White'; $bDel.Padding = '14,6'; $bDel.Margin = '4'
+    $bCancel = New-Object System.Windows.Controls.Button; $bCancel.Content = 'Ne rien supprimer'; $bCancel.Background = '#64748B'; $bCancel.Foreground = 'White'; $bCancel.Padding = '14,6'; $bCancel.Margin = '4'
+    [void]$bp.Children.Add($bDel); [void]$bp.Children.Add($bCancel); [void]$dp.Children.Add($bp)
+    $sv = New-Object System.Windows.Controls.ScrollViewer; $sv.VerticalScrollBarVisibility = 'Auto'
+    $sp = New-Object System.Windows.Controls.StackPanel
+    $checks = New-Object System.Collections.ArrayList
+    foreach ($it in $Items) {
+        $cb = New-Object System.Windows.Controls.CheckBox; $cb.IsChecked = $true; $cb.Margin = '0,3'; $cb.Tag = $it
+        $tb = New-Object System.Windows.Controls.TextBlock; $tb.TextWrapping = 'Wrap'
+        $tb.Text = "[$($it.Type)] $($it.Chemin)`n      $($it.Detail)"
+        $cb.Content = $tb
+        [void]$sp.Children.Add($cb); [void]$checks.Add($cb)
+    }
+    $sv.Content = $sp; [void]$dp.Children.Add($sv)
+    $w.Content = $dp
+    $script:LeftCtx = @{ W = $w; Checks = $checks; P = $P }
+    $bCancel.Add_Click({ $script:LeftCtx.W.Close() })
+    $bDel.Add_Click({
+        $ctx = $script:LeftCtx
+        $sel = @($ctx.Checks | Where-Object { $_.IsChecked } | ForEach-Object { $_.Tag })
+        $ctx.W.Close()
+        Remove-Leftovers $ctx.P $sel
+    })
+    [void]$w.ShowDialog()
+}
+
+function Remove-Leftovers {
+    param($P, $Items)
+    if (-not @($Items).Count) { return }
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    New-Item -ItemType Directory -Path $RegBackupDir -Force | Out-Null
+    $ok = 0; $err = @()
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $safe = ($P.Nom -replace '[^\w\-]', '_')
+    $i = 0
+    foreach ($it in $Items) {
+        try {
+            switch ($it.Type) {
+                'Registre' {
+                    $i++
+                    $regPath = ($it.Chemin -replace '^Registry::', '' -replace '^HKCU:\\', 'HKEY_CURRENT_USER\' -replace '^HKLM:\\', 'HKEY_LOCAL_MACHINE\')
+                    $bak = Join-Path $RegBackupDir "$stamp-$safe-$i.reg"
+                    $pr = Start-Process reg.exe -ArgumentList "export `"$regPath`" `"$bak`" /y" -Wait -PassThru -WindowStyle Hidden
+                    if ($pr.ExitCode -ne 0) { throw 'sauvegarde impossible, clé non supprimée' }
+                    Remove-Item -LiteralPath $it.Chemin -Recurse -Force -ErrorAction Stop
+                }
+                'Dossier' { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($it.Chemin, 'OnlyErrorDialogs', 'SendToRecycleBin') }
+                default { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($it.Chemin, 'OnlyErrorDialogs', 'SendToRecycleBin') }
+            }
+            $ok++
+        } catch { $err += "$($it.Chemin) : $($_.Exception.Message)" }
+    }
+    Update-ProgList
+    $m = "$ok reste(s) supprimé(s)."
+    if ($err.Count) { $m += "`n`nNon supprimés (fichier en cours d'utilisation ? redémarrer puis réessayer) :`n$($err -join "`n")" }
+    [void][System.Windows.MessageBox]::Show($m, $AppName)
+    Set-Status "« $($P.Nom) » : $ok reste(s) supprimé(s)."
+}
+
+function Start-LeftoverSearch {
+    param($P)
+    Set-Status "Recherche des restes de « $($P.Nom) »…"
+    $items = @(Find-Leftovers $P)
+    if (-not $items.Count) { [void][System.Windows.MessageBox]::Show("Aucun reste trouvé pour « $($P.Nom) ».", $AppName); Set-Status 'Aucun reste trouvé.'; return }
+    Show-LeftoversDialog $P $items
+}
+
+function Start-ProgramUninstall {
+    $p = $Ui.GridProgs.SelectedItem
+    if (-not $p) { [void][System.Windows.MessageBox]::Show('Sélectionner d''abord un programme dans la liste.', $AppName); return }
+    if (-not $p.Desinstall) { Start-LeftoverSearch $p; return }
+    $a = [System.Windows.MessageBox]::Show("Désinstaller « $($p.Nom) » ?`n`n1. Un point de restauration est créé.`n2. Le programme de désinstallation de l'éditeur s'ouvre : suivez ses étapes.`n3. PC Inspecteur cherche ensuite les restes (dossiers, raccourcis, registre) et vous propose de les supprimer.", $AppName, 'YesNo', 'Question')
+    if ("$a" -ne 'Yes') { return }
+    if ($p.Msi) { $exe = 'msiexec.exe'; $args2 = "/x $($p.Guid)" } else { $parts = Split-CommandLine $p.Desinstall; $exe = $parts[0]; $args2 = $parts[1] }
+    $Ui.BtnProgUninstall.IsEnabled = $false
+    $script:UninstallTarget = $p
+    Start-Background -Status "Désinstallation de « $($p.Nom) » : point de restauration puis programme de l'éditeur…" -Arg @{ Exe = $exe; Args = $args2; Key = $p.Cle; Name = $p.Nom } -Work {
+        try { Checkpoint-Computer -Description "PC Inspecteur - avant désinstallation de $($JobArg.Name)" -RestorePointType APPLICATION_UNINSTALL -ErrorAction Stop } catch { }
+        $err = $null
+        try {
+            $sp = @{ FilePath = $JobArg.Exe; Wait = $true; PassThru = $true; ErrorAction = 'Stop' }
+            if ($JobArg.Args) { $sp.ArgumentList = $JobArg.Args }
+            [void](Start-Process @sp)
+        } catch { $err = $_.Exception.Message }
+        # Certains désinstalleurs se relancent depuis le dossier temporaire : on attend que l'entrée disparaisse (60 s max)
+        $gone = $false
+        for ($i = 0; $i -lt 30; $i++) { if (-not (Test-Path -LiteralPath ('Registry::' + $JobArg.Key))) { $gone = $true; break }; Start-Sleep -Seconds 2 }
+        [pscustomobject]@{ Gone = $gone; Error = $err }
+    } -OnDone {
+        param($r)
+        $Ui.BtnProgUninstall.IsEnabled = $true
+        $p = $script:UninstallTarget
+        if ($r -and $r.Error) { [void][System.Windows.MessageBox]::Show("Le programme de désinstallation n'a pas pu être lancé :`n$($r.Error)`n`nVous pouvez utiliser « Chercher les restes » pour le retirer à la main.", $AppName) }
+        if ($r -and -not $r.Gone) {
+            $a = [System.Windows.MessageBox]::Show("La désinstallation de « $($p.Nom) » est-elle terminée ?`n`nOui : rechercher les restes maintenant.`nNon : terminer la désinstallation, puis cliquer sur « Chercher les restes ».", $AppName, 'YesNo', 'Question')
+            if ("$a" -ne 'Yes') { Update-ProgList; return }
+        }
+        Update-ProgList
+        Start-LeftoverSearch $p
+    }
+}
+
+$Ui.BtnProgList.Add_Click({ Update-ProgList })
+$Ui.TxtProgSearch.Add_TextChanged({ Show-ProgList })
+$Ui.BtnProgUninstall.Add_Click({ Start-ProgramUninstall })
+$Ui.BtnProgLeftovers.Add_Click({ $p = $Ui.GridProgs.SelectedItem; if ($p) { Start-LeftoverSearch $p } else { [void][System.Windows.MessageBox]::Show('Sélectionner d''abord un programme.', $AppName) } })
+$Ui.BtnProgSettings.Add_Click({ Start-Process 'ms-settings:appsfeatures' })
+$Ui.GridProgs.Add_MouseDoubleClick({ Start-ProgramUninstall })
+
+# ===========================================================================
+#  SÉCURITÉ : antivirus Microsoft Defender (base de signatures en ligne) et points suspects
+# ===========================================================================
+$script:SecStatus = $null
+
+function Show-SecurityState {
+    param($s, $threats)
+    $script:SecStatus = $s
+    $L = New-Object System.Collections.Generic.List[string]
+    $bad = $false; $warn = $false
+    if ($s.Error -and -not $s.SigVer) {
+        $L.Add("Microsoft Defender n'est pas disponible ($($s.Error)).")
+        if ($s.Others.Count) { $L.Add("Antivirus installé : $($s.Others -join ', '). Lancer les analyses depuis cet antivirus, ou utiliser Microsoft Safety Scanner (bouton ci-dessous, indépendant de l'antivirus installé).") } else { $L.Add('⛔ Aucun antivirus détecté : réactiver Microsoft Defender dans Sécurité Windows.'); $bad = $true }
+    } else {
+        if ($s.Mode -match 'Passive|Passif|SxS') { $L.Add("Microsoft Defender est en mode passif : l'antivirus principal est $(if ($s.Others.Count) { $s.Others -join ', ' } else { 'un autre produit' }). Les analyses ci-dessous peuvent ne pas fonctionner : utiliser votre antivirus ou Microsoft Safety Scanner.") }
+        elseif ($s.RealTime) { $L.Add('✔ Microsoft Defender actif, protection en temps réel activée.') }
+        else { $L.Add('⛔ Protection en temps réel DÉSACTIVÉE : la réactiver dans Sécurité Windows > Protection contre les virus et menaces.'); $bad = $true }
+        if ($s.SigDate) {
+            $age = ((Get-Date) - $s.SigDate).TotalDays
+            $txt = "Base de signatures : version $($s.SigVer) du $($s.SigDate.ToString('dd/MM/yyyy HH:mm'))"
+            if ($age -gt 3) { $L.Add("⚠ $txt : plus de $([int]$age) jours, cliquer sur « Mettre à jour la base antivirus »."); $warn = $true } else { $L.Add("✔ $txt (à jour).") }
+        }
+        if ($s.Pua -eq 1) { $L.Add('✔ Blocage des logiciels potentiellement indésirables (adwares, barres d''outils…) activé.') }
+        elseif ($null -ne $s.Pua) { $L.Add('⚠ Blocage des adwares et logiciels indésirables (PUA) désactivé : cliquer sur « Bloquer les adwares (PUA) ».'); $warn = $true }
+        if ($s.FullEnd) { $L.Add("Dernière analyse complète : $($s.FullEnd.ToString('dd/MM/yyyy'))$(if ($s.QuickEnd) { " · dernière analyse rapide : $($s.QuickEnd.ToString('dd/MM/yyyy'))" }).") }
+        elseif ($s.QuickEnd) { $L.Add("Dernière analyse rapide : $($s.QuickEnd.ToString('dd/MM/yyyy')) · aucune analyse complète enregistrée.") }
+    }
+    $Ui.TxtSecStatus.Text = $L -join "`n"
+    $Ui.TxtSecStatus.Foreground = if ($bad) { '#B91C1C' } elseif ($warn) { '#B45309' } else { '#15803D' }
+    if ($null -ne $threats) {
+        $Ui.GridThreats.ItemsSource = @($threats)
+        $act = @($threats | Where-Object { $_.Gravite -eq 'Critique' }).Count
+        $Ui.TxtThreats.Text = if (@($threats).Count -eq 0) { '✔ Aucune menace détectée ces 90 derniers jours.' } elseif ($act) { "⛔ $act menace(s) active(s) : cliquer sur « Supprimer les menaces actives »." } else { "$(@($threats).Count) menace(s) détectée(s) ces 90 derniers jours, toutes traitées (quarantaine ou suppression)." }
+        $Ui.TxtThreats.Foreground = if ($act) { '#B91C1C' } else { '#15803D' }
+    }
+}
+
+function Start-SecurityStatus {
+    Start-Background -Status '' -Work { [pscustomobject]@{ S = (Get-SecurityState); T = (Get-ThreatList) } } -OnDone { param($r) if ($r) { Show-SecurityState $r.S $r.T } }
+}
+
+function Start-DefenderAction {
+    param([string]$Label, [hashtable]$Arg, [string]$Done)
+    foreach ($b in 'BtnSecUpdate', 'BtnSecQuick', 'BtnSecFull', 'BtnSecFolder') { $Ui[$b].IsEnabled = $false }
+    $Ui.TxtThreats.Text = "$Label en cours… (le logiciel reste utilisable)"
+    $script:DefDone = $Done
+    Start-Background -Status "$Label en cours…" -Arg $Arg -Work {
+        $err = $null
+        try {
+            switch ($JobArg.Op) {
+                'update' { Update-MpSignature -ErrorAction Stop }
+                'scan'   { if ($JobArg.Path) { Start-MpScan -ScanType CustomScan -ScanPath $JobArg.Path -ErrorAction Stop } else { Start-MpScan -ScanType $JobArg.Type -ErrorAction Stop } }
+                'remove' { Remove-MpThreat -ErrorAction Stop }
+            }
+        } catch { $err = $_.Exception.Message }
+        [pscustomobject]@{ Error = $err; S = (Get-SecurityState); T = (Get-ThreatList) }
+    } -OnDone {
+        param($r)
+        foreach ($b in 'BtnSecUpdate', 'BtnSecQuick', 'BtnSecFull', 'BtnSecFolder') { $Ui[$b].IsEnabled = $true }
+        if (-not $r) { return }
+        Show-SecurityState $r.S $r.T
+        if ($r.Error) {
+            [void][System.Windows.MessageBox]::Show("L'opération n'a pas abouti :`n$($r.Error)`n`nSi un autre antivirus est installé, Microsoft Defender est désactivé : utiliser cet antivirus ou Microsoft Safety Scanner.", $AppName, 'OK', 'Warning')
+            Set-Status 'Opération antivirus en échec.'
+        } else {
+            Set-Status $script:DefDone
+            $act = @($r.T | Where-Object { $_.Gravite -eq 'Critique' }).Count
+            if ($script:DefDone -like 'Analyse*') { [void][System.Windows.MessageBox]::Show($(if ($act) { "$($script:DefDone)`n`n⛔ $act menace(s) active(s) : cliquer sur « Supprimer les menaces actives »." } else { "$($script:DefDone)`n`n✔ Aucune menace active." }), $AppName) }
+        }
+    }
+}
+
+$Ui.BtnSecUpdate.Add_Click({ Start-DefenderAction 'Mise à jour de la base antivirus (téléchargement depuis Microsoft)' @{ Op = 'update' } 'Base antivirus mise à jour.' })
+$Ui.BtnSecQuick.Add_Click({ Start-DefenderAction 'Analyse rapide (5 à 15 min)' @{ Op = 'scan'; Type = 'QuickScan' } 'Analyse rapide terminée.' })
+$Ui.BtnSecFull.Add_Click({
+    $a = [System.Windows.MessageBox]::Show("L'analyse complète examine tous les fichiers : elle peut durer de 30 minutes à plusieurs heures. Le PC reste utilisable mais peut être ralenti.`n`nLancer l'analyse complète ?", $AppName, 'YesNo', 'Question')
+    if ("$a" -eq 'Yes') { Start-DefenderAction 'Analyse complète' @{ Op = 'scan'; Type = 'FullScan' } 'Analyse complète terminée.' }
+})
+$Ui.BtnSecFolder.Add_Click({
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.Description = 'Dossier ou clé USB à analyser'
+    if ($dlg.ShowDialog() -eq 'OK') { Start-DefenderAction "Analyse de $($dlg.SelectedPath)" @{ Op = 'scan'; Path = $dlg.SelectedPath } "Analyse de $($dlg.SelectedPath) terminée." }
+})
+$Ui.BtnThreatRemove.Add_Click({ Start-DefenderAction 'Suppression des menaces' @{ Op = 'remove' } 'Menaces actives traitées.' })
+$Ui.BtnSecOffline.Add_Click({
+    $a = [System.Windows.MessageBox]::Show("L'analyse hors ligne redémarre le PC dans un environnement spécial pour trouver les malwares qui se cachent quand Windows tourne (rootkits). Elle dure environ 15 minutes, puis Windows redémarre normalement.`n`nEnregistrez votre travail. Redémarrer maintenant pour l'analyse hors ligne ?", $AppName, 'YesNo', 'Warning')
+    if ("$a" -eq 'Yes') { try { Start-MpWDOScan -ErrorAction Stop } catch { [void][System.Windows.MessageBox]::Show("Impossible de lancer l'analyse hors ligne :`n$($_.Exception.Message)", $AppName) } }
+})
+$Ui.BtnSecPua.Add_Click({
+    try { Set-MpPreference -PUAProtection Enabled -ErrorAction Stop; Set-Status 'Blocage des adwares et logiciels indésirables activé.'; Start-SecurityStatus }
+    catch { [void][System.Windows.MessageBox]::Show("Activation impossible (droits administrateur, autre antivirus ou réglage géré par une organisation) :`n$($_.Exception.Message)", $AppName) }
+})
+$Ui.BtnSecWin.Add_Click({ Start-Process 'windowsdefender://threat' })
+$Ui.BtnSecMsert.Add_Click({
+    $a = [System.Windows.MessageBox]::Show("Microsoft Safety Scanner est le scanner gratuit de Microsoft, avec une base de signatures du jour. Il fonctionne même si un autre antivirus est installé.`n`nTéléchargement d'environ 200 Mo depuis le site de Microsoft, puis lancement. Continuer ?", $AppName, 'YesNo', 'Question')
+    if ("$a" -ne 'Yes') { return }
+    $out = Join-Path $env:LOCALAPPDATA 'PCInspecteur\msert.exe'
+    $url = if ([Environment]::Is64BitOperatingSystem) { 'https://go.microsoft.com/fwlink/?LinkId=212732' } else { 'https://go.microsoft.com/fwlink/?LinkId=212733' }
+    $Ui.BtnSecMsert.IsEnabled = $false
+    Start-Background -Status 'Téléchargement de Microsoft Safety Scanner (environ 200 Mo)…' -Arg @{ Url = $url; Out = $out } -Work {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -Uri $JobArg.Url -OutFile $JobArg.Out -UseBasicParsing -TimeoutSec 1800
+            $sig = Get-AuthenticodeSignature $JobArg.Out
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { Remove-Item $JobArg.Out -Force; return [pscustomobject]@{ Ok = $false; Error = 'Signature Microsoft invalide : fichier supprimé par sécurité.' } }
+            [pscustomobject]@{ Ok = $true }
+        } catch { [pscustomobject]@{ Ok = $false; Error = $_.Exception.Message } }
+    } -OnDone {
+        param($r)
+        $Ui.BtnSecMsert.IsEnabled = $true
+        if ($r -and $r.Ok) { Start-Process (Join-Path $env:LOCALAPPDATA 'PCInspecteur\msert.exe'); Set-Status 'Microsoft Safety Scanner lancé : choisir « Analyse rapide » ou « Analyse complète ».' }
+        else { [void][System.Windows.MessageBox]::Show("Téléchargement impossible :`n$(if ($r) { $r.Error })", $AppName) }
+    }
+})
+
+# ---------------------------------------------------------------- Points suspects
+function Start-SuspectScan {
+    $Ui.BtnSusScan.IsEnabled = $false
+    $Ui.TxtSuspects.Text = 'Recherche des points suspects… (vérification des signatures numériques, 10 à 60 s)'
+    Start-Background -Status 'Recherche des points suspects…' -Work {
+        ,@(Get-SuspectReport)
+    } -OnDone {
+        param($r)
+        $Ui.BtnSusScan.IsEnabled = $true
+        $script:Suspects = @($r | Where-Object { $_ })
+        $Ui.GridSuspects.ItemsSource = $script:Suspects
+        $c = @($script:Suspects | Where-Object { $_.Gravite -eq 'Critique' }).Count
+        $w = @($script:Suspects | Where-Object { $_.Gravite -eq 'Avertissement' }).Count
+        $Ui.TxtSuspects.Text = if (-not $script:Suspects.Count) { '✔ Aucun point suspect : démarrage, tâches planifiées, navigateurs, hosts, proxy et exclusions antivirus sont propres.' } else { "$c point(s) très suspect(s), $w à vérifier. Sélectionner une ligne puis « Vérifier sur VirusTotal » ou « Désactiver / corriger la sélection »." }
+        $Ui.TxtSuspects.Foreground = if ($c) { '#B91C1C' } elseif ($w) { '#B45309' } else { '#15803D' }
+        Set-Status 'Recherche des points suspects terminée.'
+    }
+}
+
+function Disable-Suspect {
+    $sel = @($Ui.GridSuspects.SelectedItems)
+    if (-not $sel.Count) { [void][System.Windows.MessageBox]::Show('Sélectionner d''abord une ou plusieurs lignes.', $AppName); return }
+    $a = [System.Windows.MessageBox]::Show("Désactiver ou corriger $($sel.Count) élément(s) ?`n`n$(($sel | ForEach-Object { "- [$($_.Type)] $($_.Element)" }) -join "`n")`n`nTout est sauvegardé avant modification (registre en .reg, raccourcis déplacés, tâches seulement désactivées) : on peut revenir en arrière.", $AppName, 'YesNo', 'Warning')
+    if ("$a" -ne 'Yes') { return }
+    New-Item -ItemType Directory -Path $RegBackupDir -Force | Out-Null
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'; $i = 0; $ok = 0; $err = @()
+    function Backup-Key($psPath) {
+        $script:BkI++
+        $regPath = ($psPath -replace '^HKCU:\\?', 'HKEY_CURRENT_USER\' -replace '^HKLM:\\?', 'HKEY_LOCAL_MACHINE\')
+        $bak = Join-Path $RegBackupDir "$stamp-securite-$($script:BkI).reg"
+        $pr = Start-Process reg.exe -ArgumentList "export `"$regPath`" `"$bak`" /y" -Wait -PassThru -WindowStyle Hidden
+        if ($pr.ExitCode -ne 0) { throw 'sauvegarde du registre impossible, rien n''a été modifié' }
+    }
+    $script:BkI = 0
+    foreach ($s in $sel) {
+        try {
+            switch ($s.Action) {
+                'runkey' { Backup-Key $s.Data.Key; Remove-ItemProperty -Path $s.Data.Key -Name $s.Data.Name -ErrorAction Stop }
+                'startup' {
+                    $dst = Join-Path $env:LOCALAPPDATA 'PCInspecteur\demarrage-desactive'
+                    New-Item -ItemType Directory -Path $dst -Force | Out-Null
+                    Move-Item -LiteralPath $s.Data.File -Destination $dst -Force -ErrorAction Stop
+                }
+                'task' { Disable-ScheduledTask -TaskPath $s.Data.Path -TaskName $s.Data.Name -ErrorAction Stop | Out-Null }
+                'hosts' {
+                    $h = Join-Path $env:windir 'System32\drivers\etc\hosts'
+                    Copy-Item $h (Join-Path $env:LOCALAPPDATA "PCInspecteur\hosts-$stamp.bak") -Force
+                    Set-Content -Path $h -Value "# Fichier hosts par défaut (restauré par PC Inspecteur)`r`n# 127.0.0.1       localhost`r`n# ::1             localhost" -Encoding ASCII -ErrorAction Stop
+                    ipconfig /flushdns | Out-Null
+                }
+                'proxy' {
+                    Backup-Key 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+                    Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -Name ProxyEnable -Value 0 -ErrorAction Stop
+                    Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -Name AutoConfigURL -ErrorAction SilentlyContinue
+                }
+                'policy' { Backup-Key $s.Data.Key; Remove-Item -Path $s.Data.Key -Recurse -Force -ErrorAction Stop }
+                'exclusion' {
+                    switch ($s.Data.Kind) { 'Path' { Remove-MpPreference -ExclusionPath $s.Data.Value -ErrorAction Stop } 'Process' { Remove-MpPreference -ExclusionProcess $s.Data.Value -ErrorAction Stop } 'Extension' { Remove-MpPreference -ExclusionExtension $s.Data.Value -ErrorAction Stop } }
+                }
+            }
+            $ok++
+        } catch { $err += "$($s.Element) : $($_.Exception.Message)" }
+    }
+    $m = "$ok élément(s) désactivé(s) ou corrigé(s). Sauvegardes : $RegBackupDir (registre) et $(Join-Path $env:LOCALAPPDATA 'PCInspecteur') (hosts, raccourcis)."
+    if ($err.Count) { $m += "`n`nÉchecs :`n$($err -join "`n")" }
+    $m += "`n`nConseil : lancer ensuite une analyse rapide de l'antivirus."
+    [void][System.Windows.MessageBox]::Show($m, $AppName)
+    Start-SuspectScan
+}
+
+$Ui.BtnSusScan.Add_Click({ Start-SuspectScan })
+$Ui.BtnSusDisable.Add_Click({ Disable-Suspect })
+$Ui.BtnSusOpen.Add_Click({ $s = $Ui.GridSuspects.SelectedItem; if ($s -and $s.Fichier -and (Test-Path -LiteralPath $s.Fichier)) { Start-Process explorer.exe -ArgumentList "/select,`"$($s.Fichier)`"" } elseif ($s -and $s.Data.Key) { Set-Status "Emplacement dans le registre : $($s.Data.Key)" } })
+$Ui.BtnSusVT.Add_Click({
+    $s = $Ui.GridSuspects.SelectedItem
+    if (-not $s -or -not $s.Fichier -or -not (Test-Path -LiteralPath $s.Fichier -PathType Leaf)) { [void][System.Windows.MessageBox]::Show('Sélectionner une ligne qui désigne un fichier existant.', $AppName); return }
+    # Seule l'empreinte SHA-256 est envoyée (pas le fichier) : VirusTotal compare avec plus de 70 antivirus
+    $h = (Get-FileHash -LiteralPath $s.Fichier -Algorithm SHA256).Hash
+    Start-Process "https://www.virustotal.com/gui/file/$h"
+    Set-Status "Empreinte de $($s.Fichier) envoyée à VirusTotal. « Item not found » = fichier inconnu de VirusTotal (ni sain ni malveillant connu)."
+})
+$Ui.BtnSusWeb.Add_Click({ $s = $Ui.GridSuspects.SelectedItem; if ($s) { $n = if ($s.Fichier) { Split-Path $s.Fichier -Leaf } else { $s.Element }; Start-Process ('https://www.bing.com/search?q=' + [uri]::EscapeDataString("$n malware ou sûr")) } })
+
+
 # ---------------------------------------------------------------- Assistant Claude
 # Deux modes : compte Claude (gratuit ou Pro) dans le navigateur, ou clé API Anthropic (réponses dans le logiciel).
 # Clé chiffrée par Windows (DPAPI) : lisible seulement par cet utilisateur sur ce PC, donc rangée sur le PC et pas sur la clé USB
@@ -3101,7 +3974,7 @@ $Ui.BtnUpdate.Add_Click({ if ($script:UpdateInfo) { Install-Update } else { Star
 
 # ---------------------------------------------------------------- Démarrage
 Initialize-Builder
-$Window.Add_ContentRendered({ Start-InventoryScan; Start-LogScan; Start-UpdateCheck })
+$Window.Add_ContentRendered({ Start-InventoryScan; Start-LogScan; Start-UpdateCheck; Start-SecurityStatus; Update-ProgList })
 $Window.Add_Closed({ $JobTimer.Stop(); foreach ($j in @($script:Jobs)) { try { $j.PS.Stop(); $j.RS.Close() } catch { } } })
 if ($Window) { [void]$Window.ShowDialog() }
 else {

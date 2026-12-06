@@ -1,5 +1,5 @@
 {
-  "version": "1.3",
-  "sha256": "EBBD0559091B3D3117F2B3BCFA19EEDBE3C7D175E2E01014139C0577BCF60BB2",
-  "notes": "- Bouton « Marquer comme vu » dans Journaux : les erreurs déjà vues disparaissent, seules les nouvelles s'affichent\n- « Masquer ce défaut » dans la fenêtre de solution de chaque ligne\n- Case « Afficher les masqués » pour tout revoir"
+  "version": "1.4",
+  "sha256": "7E4FEA997867B34FAC79D9F3792A0FAC170301C595AB380EB2145E376A171F47",
+  "notes": "- Onglet Espace disque : ce qui prend le plus de place, conseils, mise à la corbeille\n- Onglet Programmes : désinstallation propre avec suppression des restes\n- Onglet Sécurité : antivirus Microsoft Defender (base mise à jour en ligne), adwares, points suspects, VirusTotal"
 }
