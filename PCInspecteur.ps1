@@ -23,7 +23,7 @@ $ScriptDir  = if ($AppDir) { $AppDir } else { Split-Path -Parent $ScriptPath }
 if (-not $DataDir) { $DataDir = $ScriptDir }
 try { if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null } } catch { $DataDir = $ScriptDir }
 $AppName    = 'PC Inspecteur'
-$AppVersion = '1.4.1'
+$AppVersion = '1.4.2'
 
 # ---------------------------------------------------------------------------
 #  Élévation administrateur + mode STA (obligatoire pour WPF)
@@ -3523,19 +3523,74 @@ function Invoke-ShutdownCmd([string]$ArgsLine) {
     else { Start-Process shutdown.exe -ArgumentList $ArgsLine -Verb RunAs -WindowStyle Hidden }
 }
 
+function Get-BiosBootState {
+    # -1 = impossible depuis Windows, 0 = pas programmé, 1 = programmé, $null = outil indisponible
+    $t = 'PCInspecteurFirmware' -as [type]
+    if (-not $t -or -not $IsAdmin) { return $null }
+    try { return [int]$t::GetState() } catch { return $null }
+}
+
+function Set-BiosBoot([bool]$On) {
+    $t = 'PCInspecteurFirmware' -as [type]
+    if (-not $t) { throw 'Fonction disponible uniquement dans PC Inspecteur.exe.' }
+    if (-not $IsAdmin) { throw 'Droits administrateur nécessaires.' }
+    $t::SetBootToFirmware($On)
+}
+
 function Restart-ToBios {
-    $fw = Get-FirmwareType
-    if ($fw -eq 'Legacy') {
-        $r = [System.Windows.MessageBox]::Show("Ce PC démarre en mode BIOS ancien (Legacy) : Windows ne peut pas ouvrir le BIOS directement.`n`nPour y entrer : redémarrer et appuyer plusieurs fois sur Suppr (Del) ou F2 dès l'allumage de l'écran.`n`nRedémarrer maintenant ?", $AppName, 'YesNo', 'Information')
-        if ($r -eq 'Yes') { Invoke-ShutdownCmd '/r /t 5' ; Set-Status 'Redémarrage dans 5 secondes : appuyer sur Suppr ou F2.' }
+    if ((Get-FirmwareType) -eq 'Legacy') {
+        $r = [System.Windows.MessageBox]::Show("Ce PC démarre en mode BIOS ancien (Legacy) : Windows ne peut pas ouvrir le BIOS directement.`n`nPour y entrer : allumer ou redémarrer le PC et appuyer plusieurs fois sur Suppr (Del) ou F2 dès que l'écran s'allume.`n`nRedémarrer maintenant ?", $AppName, 'YesNo', 'Information')
+        if ($r -eq 'Yes') { Invoke-ShutdownCmd '/r /t 5'; Set-Status 'Redémarrage dans 5 secondes : appuyer sur Suppr ou F2.' }
         return
     }
-    $r = [System.Windows.MessageBox]::Show("Le PC va redémarrer directement dans le BIOS / UEFI.`n`nEnregistrer et fermer d'abord le travail en cours : les programmes ouverts seront fermés.`n`nOui = redémarrer dans le BIOS`nNon = menu de démarrage avancé de Windows (dépannage, mode sans échec, paramètres UEFI)`nAnnuler = ne rien faire", $AppName, 'YesNoCancel', 'Warning')
+    $state = Get-BiosBootState
+    if ($state -eq -1) {
+        [void][System.Windows.MessageBox]::Show("Ce PC ne permet pas d'ouvrir le BIOS depuis Windows.`n`nPour y entrer : allumer le PC et appuyer plusieurs fois sur Suppr (Del) ou F2 dès que l'écran s'allume.", $AppName)
+        return
+    }
+    $canPlan = ($state -ne $null)
+
+    $w = New-Object System.Windows.Window
+    $w.Title = 'Démarrer sur le BIOS / UEFI'; $w.Width = 560; $w.SizeToContent = 'Height'; $w.ResizeMode = 'NoResize'
+    $w.Owner = $Window; $w.WindowStartupLocation = 'CenterOwner'; $w.FontFamily = 'Segoe UI'; $w.FontSize = 13; try { $w.Icon = $Window.Icon } catch { }
+    $sp = New-Object System.Windows.Controls.StackPanel; $sp.Margin = '16'
+    $t = New-Object System.Windows.Controls.TextBlock; $t.TextWrapping = 'Wrap'; $t.Margin = '0,0,0,12'
+    $t.Text = if (-not $canPlan) { "Mode limité (non administrateur) : seul le redémarrage immédiat est possible, Windows demandera l'autorisation." }
+              elseif ($state -eq 1) { "✔ Le BIOS est déjà programmé : il s'ouvrira au prochain démarrage du PC, qu'il soit redémarré ou éteint puis rallumé." }
+              else { "La consigne est enregistrée dans la carte mère : le BIOS s'ouvre au prochain démarrage, même si le PC est éteint puis rallumé plus tard. Elle ne sert qu'une fois." }
+    [void]$sp.Children.Add($t)
+    $script:BiosCtx = @{ W = $w; Choice = $null }
+    $mk = {
+        param($txt, $tag, $color, $enabled)
+        $bt = New-Object System.Windows.Controls.Button
+        $bt.Content = $txt; $bt.Tag = $tag; $bt.Background = $color; $bt.Foreground = 'White'
+        $bt.Padding = '12,8'; $bt.Margin = '0,3'; $bt.HorizontalContentAlignment = 'Left'; $bt.IsEnabled = $enabled
+        $bt.Add_Click({ param($sn, $e) $script:BiosCtx.Choice = $sn.Tag; $script:BiosCtx.W.Close() })
+        [void]$sp.Children.Add($bt)
+    }
+    & $mk '🔄  Redémarrer maintenant sur le BIOS' 'restart' '#7C3AED' $true
+    & $mk '⏻  Éteindre le PC (le BIOS s''ouvrira au rallumage)' 'off' '#6D28D9' $true
+    & $mk '📌  Programmer seulement (BIOS au prochain démarrage, quel qu''il soit)' 'plan' '#0F766E' ($canPlan -and $state -ne 1)
+    & $mk '✖  Annuler la programmation' 'unplan' '#B91C1C' ($canPlan -and $state -eq 1)
+    & $mk '🛠  Démarrage avancé de Windows (mode sans échec, dépannage)' 'advanced' '#475569' $true
+    & $mk 'Fermer' $null '#64748B' $true
+    $w.Content = $sp
+    [void]$w.ShowDialog()
+    $c = $script:BiosCtx.Choice
+    if (-not $c) { return }
     try {
-        if ($r -eq 'Yes') { Invoke-ShutdownCmd '/r /fw /f /t 5'; Set-Status 'Redémarrage dans le BIOS dans 5 secondes...' }
-        elseif ($r -eq 'No') { Invoke-ShutdownCmd '/r /o /f /t 5'; Set-Status 'Redémarrage vers le démarrage avancé dans 5 secondes...' }
+        switch ($c) {
+            'plan'     { Set-BiosBoot $true; Set-Status 'BIOS programmé pour le prochain démarrage (redémarrage ou arrêt puis rallumage).'
+                         [void][System.Windows.MessageBox]::Show("C'est programmé : le BIOS s'ouvrira au prochain démarrage du PC, que tu redémarres ou que tu éteignes puis rallumes.`n`nSi ce n'est pas le cas (certaines cartes mères avec le démarrage rapide de Windows), éteindre avec « Éteindre le PC » dans cette fenêtre.", $AppName) }
+            'unplan'   { Set-BiosBoot $false; Set-Status 'Programmation du BIOS annulée : le PC démarrera normalement.' }
+            'restart'  { if ($canPlan) { Set-BiosBoot $true; Invoke-ShutdownCmd '/r /f /t 5' } else { Invoke-ShutdownCmd '/r /fw /f /t 5' }
+                         Set-Status 'Redémarrage sur le BIOS dans 5 secondes...' }
+            'off'      { if ($canPlan) { Set-BiosBoot $true; Invoke-ShutdownCmd '/s /f /t 5' } else { Invoke-ShutdownCmd '/s /fw /f /t 5' }
+                         Set-Status 'Arrêt dans 5 secondes : le BIOS s''ouvrira au rallumage.' }
+            'advanced' { Invoke-ShutdownCmd '/r /o /f /t 5'; Set-Status 'Redémarrage vers le démarrage avancé dans 5 secondes...' }
+        }
     } catch {
-        [void][System.Windows.MessageBox]::Show("Redémarrage impossible : $($_.Exception.Message)`n`nAutre méthode : Paramètres > Système > Récupération > Démarrage avancé > Redémarrer maintenant, puis Dépannage > Options avancées > Changer les paramètres du microprogramme UEFI.", $AppName)
+        [void][System.Windows.MessageBox]::Show("Opération impossible : $($_.Exception.Message)`n`nAutre méthode : Paramètres > Système > Récupération > Démarrage avancé > Redémarrer maintenant, puis Dépannage > Options avancées > Changer les paramètres du microprogramme UEFI.", $AppName)
     }
 }
 $Ui.BtnBios.Add_Click({ Restart-ToBios })

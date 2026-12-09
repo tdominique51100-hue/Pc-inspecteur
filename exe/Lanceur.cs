@@ -17,8 +17,8 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyDescription("Diagnostic matériel, compatibilité, journaux, pilotes et configurateur PC")]
 [assembly: AssemblyProduct("PC Inspecteur")]
 [assembly: AssemblyCopyright("PC Inspecteur")]
-[assembly: AssemblyVersion("1.4.1.0")]
-[assembly: AssemblyFileVersion("1.4.1.0")]
+[assembly: AssemblyVersion("1.4.2.0")]
+[assembly: AssemblyFileVersion("1.4.2.0")]
 
 static class Program
 {
@@ -184,5 +184,80 @@ static class Program
                 s.CopyTo(f);
             }
         }
+    }
+}
+
+// Démarrage sur le BIOS / UEFI : positionne le bit EFI_OS_INDICATIONS_BOOT_TO_FW_UI de la variable
+// UEFI standard OsIndications (même mécanisme que « shutdown /fw »). La consigne est gardée dans la
+// mémoire de la carte mère : elle s'applique au prochain démarrage, après un redémarrage ou un arrêt.
+// Utilisé depuis le script : [PCInspecteurFirmware]::GetState() / SetBootToFirmware($true|$false)
+public static class PCInspecteurFirmware
+{
+    const string EfiGlobal = "{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}";
+    const ulong BootToFwUi = 1;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFirmwareEnvironmentVariableExW(string name, string guid, byte[] buffer, uint size, out uint attributes);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool SetFirmwareEnvironmentVariableExW(string name, string guid, byte[] value, uint size, uint attributes);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetCurrentProcess();
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool LookupPrivilegeValueW(string system, string name, out long luid);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref TokPriv newState, int len, IntPtr prev, IntPtr retLen);
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr h);
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    struct TokPriv { public int Count; public long Luid; public int Attr; }
+
+    static void EnablePrivilege()
+    {
+        IntPtr tok;
+        if (!OpenProcessToken(GetCurrentProcess(), 0x28, out tok)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try
+        {
+            TokPriv tp = new TokPriv(); tp.Count = 1; tp.Attr = 2;
+            if (!LookupPrivilegeValueW(null, "SeSystemEnvironmentPrivilege", out tp.Luid)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (!AdjustTokenPrivileges(tok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            int err = Marshal.GetLastWin32Error();
+            if (err == 1300) throw new Win32Exception(err); // privilège non accordé (pas administrateur)
+        }
+        finally { CloseHandle(tok); }
+    }
+
+    static bool Read(string name, out ulong value, out uint attr)
+    {
+        byte[] buf = new byte[8]; value = 0;
+        uint n = GetFirmwareEnvironmentVariableExW(name, EfiGlobal, buf, (uint)buf.Length, out attr);
+        if (n == 0) return false;
+        value = BitConverter.ToUInt64(buf, 0);
+        return true;
+    }
+
+    // -1 = non pris en charge (BIOS ancien ou firmware sans cette option), 0 = pas programmé, 1 = programmé
+    public static int GetState()
+    {
+        EnablePrivilege();
+        ulong sup, cur; uint attr;
+        if (!Read("OsIndicationsSupported", out sup, out attr) || (sup & BootToFwUi) == 0) return -1;
+        if (!Read("OsIndications", out cur, out attr)) return 0;
+        return (cur & BootToFwUi) != 0 ? 1 : 0;
+    }
+
+    public static void SetBootToFirmware(bool on)
+    {
+        EnablePrivilege();
+        ulong sup, cur; uint attr;
+        if (!Read("OsIndicationsSupported", out sup, out attr) || (sup & BootToFwUi) == 0)
+            throw new InvalidOperationException("Ce PC ne permet pas d'ouvrir le BIOS depuis Windows.");
+        if (!Read("OsIndications", out cur, out attr)) { cur = 0; attr = 7; } // NV + BS + RT
+        cur = on ? (cur | BootToFwUi) : (cur & ~BootToFwUi);
+        byte[] b = BitConverter.GetBytes(cur);
+        if (!SetFirmwareEnvironmentVariableExW("OsIndications", EfiGlobal, b, (uint)b.Length, attr == 0 ? 7u : attr))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
     }
 }

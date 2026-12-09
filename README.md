@@ -79,6 +79,18 @@ Un abonnement Claude Pro ne peut pas servir de clé à un logiciel tiers : c'est
 - Les fichiers se trouvent à côté du script : `composants.json` pour le catalogue et `mes-configs.json` pour les configurations. Avec l'exe, ils sont dans le dossier caché « PC Inspecteur - données » à côté de l'exe, et sont conservés lors des mises à jour de l'exe.
 - Si l'adresse de recherche Idealo change, il suffit de modifier `priceSearchUrl` dans `composants.json`.
 
+## Redémarrer sur le BIOS
+
+Le bouton « ⚙ Redémarrer sur le BIOS », en haut de la fenêtre, propose :
+
+- de redémarrer tout de suite sur le BIOS / UEFI ;
+- d'éteindre le PC, le BIOS s'ouvrant au rallumage ;
+- de programmer seulement : le BIOS s'ouvre au prochain démarrage, que le PC soit redémarré ou éteint puis rallumé ;
+- d'annuler une programmation ;
+- d'ouvrir le démarrage avancé de Windows.
+
+La consigne est écrite dans la variable UEFI standard `OsIndications`, comme le fait `shutdown /fw`. Elle ne sert qu'une fois. Sur un PC en BIOS ancien (Legacy), le logiciel indique la touche à utiliser (Suppr ou F2).
+
 ## Mises à jour du logiciel
 
 Au démarrage, PC Inspecteur vérifie s'il existe une nouvelle version sur GitHub (fichier `version.json` du dépôt). Si c'est le cas, le bouton **Mises à jour** devient vert. Un clic télécharge la nouvelle version, vérifie son empreinte SHA-256 et remplace l'exe à son emplacement (clé USB comprise). Il ne reste qu'à redémarrer le logiciel. Les configurations et les prix enregistrés sont conservés.

@@ -1,5 +1,5 @@
 {
-  "version": "1.4.1",
-  "sha256": "77d90683713a0abaa2dc7d206027a471cacf873a33d15e68d43ee7ea1cf7a241",
-  "notes": "Nouveau bouton « Redémarrer sur le BIOS » (accès direct au BIOS / UEFI ou au démarrage avancé de Windows)."
+  "version": "1.4.2",
+  "sha256": "732a1e91f625852b928571535051c751f416ccc4310f09777fa74d4c7a8bc214",
+  "notes": "Redémarrer sur le BIOS : la consigne est gardée par la carte mère, le BIOS s'ouvre au prochain démarrage même après un arrêt complet (redémarrer, éteindre, ou programmer seulement)."
 }
