@@ -23,7 +23,7 @@ $ScriptDir  = if ($AppDir) { $AppDir } else { Split-Path -Parent $ScriptPath }
 if (-not $DataDir) { $DataDir = $ScriptDir }
 try { if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null } } catch { $DataDir = $ScriptDir }
 $AppName    = 'PC Inspecteur'
-$AppVersion = '1.4'
+$AppVersion = '1.4.1'
 
 # ---------------------------------------------------------------------------
 #  Élévation administrateur + mode STA (obligatoire pour WPF)
@@ -1498,6 +1498,7 @@ function New-Builds {
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
           <CheckBox x:Name="ChkShowHidden" Content="Afficher les masqués" Foreground="White" VerticalAlignment="Center" Margin="6,0,10,0" ToolTip="Afficher aussi les défauts marqués comme vus"/>
           <Button x:Name="BtnUpdate" Content="Mises à jour" Background="#64748B" ToolTip="Vérifier s'il existe une nouvelle version de PC Inspecteur"/>
+          <Button x:Name="BtnBios" Content="⚙ Redémarrer sur le BIOS" Background="#7C3AED" ToolTip="Redémarrer le PC directement dans le BIOS / UEFI (réglages de la carte mère)"/>
           <Button x:Name="BtnShot" Content="📷 Capture" Background="#64748B" ToolTip="Capture de la fenêtre : copiée dans le presse-papiers et enregistrée sur le Bureau"/>
           <Button x:Name="BtnClaude" Content="🤖 Demander à Claude" Background="#D97757"/>
           <Button x:Name="BtnAll" Content="Tout analyser"/>
@@ -3509,6 +3510,35 @@ function Save-WindowShot {
     } catch { Set-Status "Capture impossible : $($_.Exception.Message). Utilisez Windows+Maj+S." }
 }
 $Ui.BtnShot.Add_Click({ Save-WindowShot })
+
+# ---------- Redémarrage sur le BIOS / UEFI ----------
+function Get-FirmwareType {
+    # PEFirmwareType : 1 = BIOS ancien (Legacy), 2 = UEFI
+    try { $v = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control' -Name PEFirmwareType -ErrorAction Stop).PEFirmwareType } catch { $v = 0 }
+    switch ($v) { 2 { 'UEFI' } 1 { 'Legacy' } default { 'Inconnu' } }
+}
+
+function Invoke-ShutdownCmd([string]$ArgsLine) {
+    if ($IsAdmin) { Start-Process shutdown.exe -ArgumentList $ArgsLine -WindowStyle Hidden }
+    else { Start-Process shutdown.exe -ArgumentList $ArgsLine -Verb RunAs -WindowStyle Hidden }
+}
+
+function Restart-ToBios {
+    $fw = Get-FirmwareType
+    if ($fw -eq 'Legacy') {
+        $r = [System.Windows.MessageBox]::Show("Ce PC démarre en mode BIOS ancien (Legacy) : Windows ne peut pas ouvrir le BIOS directement.`n`nPour y entrer : redémarrer et appuyer plusieurs fois sur Suppr (Del) ou F2 dès l'allumage de l'écran.`n`nRedémarrer maintenant ?", $AppName, 'YesNo', 'Information')
+        if ($r -eq 'Yes') { Invoke-ShutdownCmd '/r /t 5' ; Set-Status 'Redémarrage dans 5 secondes : appuyer sur Suppr ou F2.' }
+        return
+    }
+    $r = [System.Windows.MessageBox]::Show("Le PC va redémarrer directement dans le BIOS / UEFI.`n`nEnregistrer et fermer d'abord le travail en cours : les programmes ouverts seront fermés.`n`nOui = redémarrer dans le BIOS`nNon = menu de démarrage avancé de Windows (dépannage, mode sans échec, paramètres UEFI)`nAnnuler = ne rien faire", $AppName, 'YesNoCancel', 'Warning')
+    try {
+        if ($r -eq 'Yes') { Invoke-ShutdownCmd '/r /fw /f /t 5'; Set-Status 'Redémarrage dans le BIOS dans 5 secondes...' }
+        elseif ($r -eq 'No') { Invoke-ShutdownCmd '/r /o /f /t 5'; Set-Status 'Redémarrage vers le démarrage avancé dans 5 secondes...' }
+    } catch {
+        [void][System.Windows.MessageBox]::Show("Redémarrage impossible : $($_.Exception.Message)`n`nAutre méthode : Paramètres > Système > Récupération > Démarrage avancé > Redémarrer maintenant, puis Dépannage > Options avancées > Changer les paramètres du microprogramme UEFI.", $AppName)
+    }
+}
+$Ui.BtnBios.Add_Click({ Restart-ToBios })
 
 
 # ---------------------------------------------------------------- Défauts déjà vus (masqués)

@@ -1,5 +1,5 @@
 {
-  "version": "1.4",
-  "sha256": "7E4FEA997867B34FAC79D9F3792A0FAC170301C595AB380EB2145E376A171F47",
-  "notes": "- Onglet Espace disque : ce qui prend le plus de place, conseils, mise à la corbeille\n- Onglet Programmes : désinstallation propre avec suppression des restes\n- Onglet Sécurité : antivirus Microsoft Defender (base mise à jour en ligne), adwares, points suspects, VirusTotal"
+  "version": "1.4.1",
+  "sha256": "77d90683713a0abaa2dc7d206027a471cacf873a33d15e68d43ee7ea1cf7a241",
+  "notes": "Nouveau bouton « Redémarrer sur le BIOS » (accès direct au BIOS / UEFI ou au démarrage avancé de Windows)."
 }
