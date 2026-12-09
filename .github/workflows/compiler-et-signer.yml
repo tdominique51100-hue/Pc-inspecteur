@@ -1,0 +1,96 @@
+# Compile « PC Inspecteur.exe » sur un serveur Windows de GitHub, le fait signer par SignPath
+# (si le projet est configuré), puis le publie sur main (exe + version.json) et dans une release.
+#
+# Configuration SignPath (après acceptation par la SignPath Foundation) :
+#   Settings > Secrets and variables > Actions
+#     Secret    SIGNPATH_API_TOKEN          jeton d'API SignPath (utilisateur CI)
+#     Variable  SIGNPATH_ORGANIZATION_ID    identifiant de l'organisation SignPath
+#     Variable  SIGNPATH_PROJECT_SLUG       ex. Pc-inspecteur
+#     Variable  SIGNPATH_POLICY_SLUG        ex. release-signing
+name: Compiler et signer
+
+on:
+  workflow_dispatch:
+    inputs:
+      publier:
+        description: "Publier l'exe sur main et dans une release (sinon : compilation de test seulement)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compiler l'exe
+        shell: cmd
+        run: |
+          set CSC=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe
+          "%CSC%" /nologo /target:winexe /platform:anycpu /optimize /codepage:65001 /win32icon:icone.ico /resource:PCInspecteur.ps1,PCInspecteur.ps1 /resource:composants.json,composants.json /resource:icone.ico,icone.ico /out:"PC Inspecteur.exe" exe\Lanceur.cs
+
+      - name: Vérifier la version
+        id: ver
+        shell: pwsh
+        run: |
+          $ps = Select-String -Path PCInspecteur.ps1 -Pattern "^\`$AppVersion = '([^']+)'" | Select-Object -First 1
+          $v = $ps.Matches[0].Groups[1].Value
+          $file = (Get-Item 'PC Inspecteur.exe').VersionInfo.FileVersion
+          $json = Get-Content version.json -Raw | ConvertFrom-Json
+          Write-Host "Script : $v  ·  Exe : $file  ·  version.json : $($json.version)"
+          if (-not $file.StartsWith($v)) { throw "La version de l'exe ($file) ne correspond pas au script ($v)." }
+          if ($json.version -ne $v) { throw "version.json ($($json.version)) ne correspond pas au script ($v)." }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Envoyer l'exe non signé
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: pc-inspecteur-non-signe
+          path: PC Inspecteur.exe
+          if-no-files-found: error
+
+      - name: Signer avec SignPath
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signe
+
+      - name: Récupérer l'exe signé
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        shell: pwsh
+        run: |
+          $f = Get-ChildItem signe -Recurse -Filter 'PC Inspecteur.exe' | Select-Object -First 1
+          if (-not $f) { throw "Exe signé introuvable." }
+          Copy-Item $f.FullName 'PC Inspecteur.exe' -Force
+          $sig = Get-AuthenticodeSignature 'PC Inspecteur.exe'
+          Write-Host "Signature : $($sig.Status) · $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw "La signature n'est pas valide." }
+
+      - name: Publier sur main et dans une release
+        if: ${{ inputs.publier }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = '${{ steps.ver.outputs.version }}'
+          $sha = (Get-FileHash 'PC Inspecteur.exe' -Algorithm SHA256).Hash.ToLower()
+          $json = Get-Content version.json -Raw -Encoding utf8 | ConvertFrom-Json
+          $json.sha256 = $sha
+          [IO.File]::WriteAllText("$PWD\version.json", ($json | ConvertTo-Json) + "`n", (New-Object Text.UTF8Encoding $false))
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add 'PC Inspecteur.exe' version.json
+          git commit -m "Version $v : exe compilé et signé par GitHub Actions"
+          git push origin HEAD:main
+          gh release create "v$v" 'PC Inspecteur.exe' --title "PC Inspecteur $v" --notes $json.notes

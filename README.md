@@ -103,6 +103,39 @@ Le dépôt doit être **public** pour que le téléchargement fonctionne sans co
 3. Mettre à jour `version.json` : numéro de version, empreinte SHA-256 de l'exe (commande PowerShell `Get-FileHash "PC Inspecteur.exe"`) et nouveautés.
 4. Envoyer le tout sur `main`.
 
+## Signature du code et confidentialité
+
+### Politique de signature (code signing policy)
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- L'exe est compilé à partir des sources de ce dépôt par GitHub Actions (`.github/workflows/compiler-et-signer.yml`), puis signé par SignPath. Aucun exe compilé sur une machine personnelle n'est signé.
+- Rôles :
+  - auteurs et relecteurs (committers and reviewers) : [tdominique51100-hue](https://github.com/tdominique51100-hue) ;
+  - approbateurs (approvers) : [tdominique51100-hue](https://github.com/tdominique51100-hue).
+- Chaque demande de signature est approuvée manuellement.
+- Les comptes ayant accès au dépôt et à SignPath utilisent l'authentification à deux facteurs.
+
+### Politique de confidentialité (privacy policy)
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
+Connexions réseau du logiciel :
+
+- **Au démarrage**, lecture de `version.json` sur `raw.githubusercontent.com` pour savoir si une mise à jour existe. Aucune donnée n'est envoyée.
+- **Sur demande de l'utilisateur uniquement :**
+  - téléchargement de la mise à jour depuis GitHub ;
+  - questions à l'assistant Claude envoyées à `api.anthropic.com` avec la clé de l'utilisateur ; le résumé du diagnostic n'est joint que si l'utilisateur le choisit ;
+  - ouverture dans le navigateur des sites de prix, des sites des fabricants, de Bing et de VirusTotal (seule l'empreinte SHA-256 du fichier est transmise) ;
+  - téléchargement de l'outil de suppression de logiciels malveillants de Microsoft (MSERT) depuis `go.microsoft.com` ;
+  - mises à jour Windows, winget et Microsoft Defender par les outils de Windows.
+
+Le logiciel ne collecte aucune statistique et n'envoie aucune télémétrie.
+
+## Licence
+
+MIT : voir [LICENSE](LICENSE).
+
 ## Recompiler l'exe
 
 Après une modification de `PCInspecteur.ps1` ou de `composants.json`, lancer `exe\build-exe.bat` sous Windows. Il utilise le compilateur C# déjà présent dans Windows (.NET Framework 4) : rien à installer.
