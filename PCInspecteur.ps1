@@ -23,7 +23,7 @@ $ScriptDir  = if ($AppDir) { $AppDir } else { Split-Path -Parent $ScriptPath }
 if (-not $DataDir) { $DataDir = $ScriptDir }
 try { if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null } } catch { $DataDir = $ScriptDir }
 $AppName    = 'PC Inspecteur'
-$AppVersion = '1.4.2'
+$AppVersion = '1.5'
 
 # ---------------------------------------------------------------------------
 #  Élévation administrateur + mode STA (obligatoire pour WPF)
@@ -1707,6 +1707,43 @@ function New-Builds {
             </DataGrid.Columns>
           </DataGrid>
         </DockPanel>
+      </TabItem>
+
+      <!-- ================= CODES ERREUR ================= -->
+      <TabItem x:Name="TabCodes" Header="  Codes erreur  ">
+        <Grid>
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/><RowDefinition Height="150"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/>
+          </Grid.RowDefinitions>
+          <TextBlock Grid.Row="0" Margin="6" TextWrapping="Wrap" Text="Taper ou coller un code d'erreur (0x80070005, Code 43, IRQL_NOT_LESS_OR_EQUAL, ID d'événement 41, erreur MySQL 1064…) ou un journal entier : PC Inspecteur explique chaque erreur et propose la solution. Ctrl+Entrée pour analyser."/>
+          <TextBox Grid.Row="1" x:Name="TxtCodeInput" Margin="6,0" AcceptsReturn="True" AcceptsTab="True" TextWrapping="NoWrap" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12"/>
+          <WrapPanel Grid.Row="2" Margin="0,4,0,0">
+            <Button x:Name="BtnCodeAnalyze" Content="Trouver la solution" Background="#16A34A"/>
+            <Button x:Name="BtnCodePaste" Content="Coller et analyser"/>
+            <Button x:Name="BtnCodeFile" Content="Ouvrir un fichier journal…" Background="#64748B"/>
+            <Button x:Name="BtnCodeClaude" Content="🤖 Demander à Claude" Background="#D97757"/>
+            <Button x:Name="BtnCodeWeb" Content="Rechercher sur le web" Background="#64748B"/>
+            <Button x:Name="BtnCodeClear" Content="Effacer" Background="#64748B"/>
+          </WrapPanel>
+          <TextBlock Grid.Row="3" x:Name="TxtCodeSummary" Margin="6,2" FontWeight="SemiBold" TextWrapping="Wrap"/>
+          <DataGrid Grid.Row="4" x:Name="GridCodes">
+            <DataGrid.Columns>
+              <DataGridTextColumn Header="" Binding="{Binding Icone}" Width="30" ElementStyle="{StaticResource Center}"/>
+              <DataGridTextColumn Header="Code" Binding="{Binding Code}" Width="130" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Type" Binding="{Binding Type}" Width="130" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Nb" Binding="{Binding Nb}" Width="45"/>
+              <DataGridTextColumn Header="Signification" Binding="{Binding Signification}" Width="*" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTextColumn Header="Solution" Binding="{Binding Solution}" Width="*" ElementStyle="{StaticResource Wrap}"/>
+              <DataGridTemplateColumn Header="Solution directe" Width="140">
+                <DataGridTemplateColumn.CellTemplate>
+                  <DataTemplate>
+                    <Button Content="{Binding ActionLabel}" IsEnabled="{Binding HasAction}" Margin="2" Padding="6,3" FontSize="12" Cursor="Hand" ToolTip="Voir la solution et l'appliquer"/>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
+            </DataGrid.Columns>
+          </DataGrid>
+        </Grid>
       </TabItem>
 
       <!-- ================= RÉPARATIONS ================= -->
@@ -3753,6 +3790,18 @@ $Fixes = @{
                        Run = { param($i, $r) Invoke-Console 'Économie d''énergie PCI Express' "powercfg /setacvalueindex SCHEME_CURRENT SUB_PCIEXPRESS ASPM 0`npowercfg /setdcvalueindex SCHEME_CURRENT SUB_PCIEXPRESS ASPM 0`npowercfg /setactive SCHEME_CURRENT`nWrite-Host 'Gestion d''alimentation PCI Express désactivée.' -ForegroundColor Green" -WithRestore:$r } }
     'apps-update' = @{ Btn = 'Mettre à jour les applications'; Run = { param($i, $r) Invoke-WingetUpdate } }
     'power'       = @{ Btn = 'Ouvrir les options d''alimentation'; Run = { param($i, $r) Start-Process powercfg.cpl } }
+    'claude'      = @{ Btn = 'Demander à Claude'; Run = { param($i, $r) Show-Claude ("J'ai cette erreur : $($i.Source)`n$($i.Probleme)`nLignes concernées :`n$($i.Message)`n`nExplique la cause probable et la solution pas à pas.") } }
+    'codesearch'  = @{ Btn = 'Rechercher ce code sur le web'; Run = { param($i, $r) $q = if ($i.Code -and $i.Code -ne '—') { "$($i.Code) $($i.Type) solution" } else { ($i.Message -split "`n")[0] }; Start-Process ('https://www.bing.com/search?q=' + [uri]::EscapeDataString($q)) } }
+    'time'        = @{ Btn = 'Ouvrir Date et heure'; Run = { param($i, $r) Start-Process 'ms-settings:dateandtime' } }
+    'programs'    = @{ Btn = 'Ouvrir Applications installées'; Run = { param($i, $r) Start-Process 'ms-settings:appsfeatures' } }
+    'activation'  = @{ Btn = 'Ouvrir l''activation de Windows'; Run = { param($i, $r) Start-Process 'ms-settings:activation' } }
+    'vcredist'    = @{ Btn = 'Télécharger Visual C++ Redistributable'; Run = { param($i, $r) Start-Process 'https://learn.microsoft.com/fr-fr/cpp/windows/latest-supported-vc-redist' } }
+    'dotnet'      = @{ Btn = 'Télécharger .NET'; Run = { param($i, $r) Start-Process 'https://dotnet.microsoft.com/fr-fr/download/dotnet-framework' } }
+    'store'       = @{ Btn = 'Réinitialiser le Microsoft Store'; Run = { param($i, $r) Start-Process wsreset.exe } }
+    'printer'     = @{ Btn = 'Ouvrir les imprimantes'; Run = { param($i, $r) Start-Process 'ms-settings:printers' } }
+    'services'    = @{ Btn = 'Ouvrir les services'; Run = { param($i, $r) Start-Process services.msc } }
+    'verifier'    = @{ Btn = 'Désactiver le vérificateur de pilotes'; Run = { param($i, $r) Invoke-Console 'Vérificateur de pilotes' "verifier /reset`nWrite-Host 'Vérificateur de pilotes désactivé : redémarrer le PC.' -ForegroundColor Green" } }
+    'rstrui'      = @{ Btn = 'Restaurer un point de restauration'; Run = { param($i, $r) Invoke-RepairById 'rstrui' } }
 }
 
 function Get-DeviceFix {
@@ -3915,7 +3964,7 @@ function Show-Solution {
     $f.STitle.Text = "$title"
     $f.SProb.Text = "$prob"
     $f.SSol.Text = "$sol"
-    if ($Item.Message) { $f.SMsg.Text = "Message Windows :`n" + $Item.Message.Substring(0, [math]::Min(2500, $Item.Message.Length)) } else { $f.SMsg.Visibility = 'Collapsed' }
+    if ($Item.Message) { $f.SMsg.Text = "Message d'origine :`n" + $Item.Message.Substring(0, [math]::Min(2500, $Item.Message.Length)) } else { $f.SMsg.Visibility = 'Collapsed' }
     if ($fix.Run) {
         $f.SRun.Content = $fix.Btn
         $f.SAuto.Text = "Le bouton vert applique la correction pour vous$(if ($fix.Restore) { ' (une fenêtre montre la progression)' } else { '' })."
@@ -3957,6 +4006,371 @@ foreach ($gn in 'GridCompat', 'GridHealth', 'GridLogs', 'GridDrivers') {
     })
     $Ui[$gn].Add_MouseDoubleClick({ param($s, $e) $it = $s.SelectedItem; if ($it -and $it.HasAction) { Show-Solution $it } })
 }
+
+# ---------- Codes erreur : explication et solution ----------
+# Une ligne par code : clé | gravité (C/A/I) | type | signification | solution | correction directe ($Fixes)
+$CodeDb = @{}
+function Add-CodeDb([string]$Kind, [string[]]$Lines) {
+    foreach ($l in $Lines) {
+        $p = $l -split '\|'
+        $e = [pscustomobject]@{ Sev = $p[1]; Type = $p[2]; Sens = $p[3]; Sol = $p[4]; Fix = $p[5] }
+        foreach ($k in ($p[0] -split ',')) { $CodeDb["$Kind|$($k.Trim().ToLower())"] = $e }
+    }
+}
+
+Add-CodeDb 'hex' @(
+    '0x80070005|A|Windows|Accès refusé.|Relancer l''opération en administrateur. Si c''est Windows Update : réparer Windows Update. Vérifier aussi que l''antivirus ne bloque pas.|resetwu'
+    '0x80070002,0x80070003|A|Windows|Fichier ou chemin introuvable (souvent Windows Update).|Réparer Windows Update puis relancer la recherche de mises à jour.|resetwu'
+    '0x8007000d|A|Windows Update|Données de mise à jour non valides ou corrompues.|Réparer Windows Update (vide le cache de téléchargement).|resetwu'
+    '0x80070020|A|Windows|Fichier utilisé par un autre programme.|Redémarrer le PC ; si ça revient, désactiver l''antivirus tiers le temps de l''opération.|reboot'
+    '0x80070057|A|Windows|Paramètre incorrect.|Réparer les fichiers système (DISM + SFC). Pour une sauvegarde ou un formatage : vérifier le disque.|dismsfc'
+    '0x80070015|A|Disque|Le périphérique n''est pas prêt (disque, clé USB).|Rebrancher le périphérique, changer de port ou de câble, puis vérifier le disque.|chkscan'
+    '0x80070017|A|Disque|Erreur de données (CRC) : lecture impossible.|Vérifier le disque ; si c''est une clé USB ou un DVD d''installation, en refaire un.|chkscan'
+    '0x8007045d|A|Disque|Erreur d''entrée/sortie : lecture ou écriture impossible.|Vérifier le disque, changer de câble ou de port USB, sauvegarder les données importantes.|chkscan'
+    '0x80070570|A|Disque|Fichier ou dossier corrompu et illisible.|Vérifier et réparer le disque ; si c''est une copie, retélécharger ou recopier le fichier.|chkscan'
+    '0x8007025d|A|Installation|Données corrompues pendant la copie (souvent clé USB ou RAM).|Refaire la clé d''installation sur une autre clé, puis tester la mémoire.|mdsched'
+    '0x80070070|A|Disque|Espace disque insuffisant.|Libérer de la place (onglet Espace disque) puis recommencer.|temp'
+    '0x80070422|A|Windows|Un service nécessaire est désactivé (souvent Windows Update).|Réparer Windows Update : les services sont remis en démarrage automatique.|resetwu'
+    '0x80070643|A|Installation|Échec d''installation (MSI, .NET, Defender).|Réparer Windows Update puis relancer ; pour .NET, installer la dernière version depuis Microsoft.|resetwu'
+    '0x80070652|A|Installation|Une autre installation est déjà en cours.|Attendre la fin de l''autre installation ou redémarrer le PC.|reboot'
+    '0x80070bc2,0x80070bc9,0x80240017|I|Windows Update|Un redémarrage est nécessaire pour terminer.|Redémarrer le PC puis relancer Windows Update.|reboot'
+    '0x8007007e|A|Windows|Module (DLL) introuvable.|Réinstaller le programme concerné ; sinon réparer Windows (DISM + SFC).|dismsfc'
+    '0x800700c1|A|Windows|Ce n''est pas une application valide (32/64 bits ou fichier abîmé).|Retélécharger le programme dans la bonne version (32 ou 64 bits).|codesearch'
+    '0x80004005|A|Windows|Erreur non spécifiée.|Le message qui l''accompagne donne la cause ; essayer de réparer Windows (DISM + SFC).|dismsfc'
+    '0x80073712|A|Windows Update|Composants de Windows endommagés.|Réparer Windows (DISM + SFC) puis relancer Windows Update.|dismsfc'
+    '0x800f081f,0x800f0906,0x800f0907|A|Windows|Fichiers sources introuvables (DISM, .NET 3.5).|Réparer Windows (DISM + SFC) avec Internet branché, puis réessayer.|dismsfc'
+    '0x800f0922|A|Windows Update|Mise à jour impossible (connexion ou partition système pleine).|Vérifier Internet, désactiver le VPN, puis réparer Windows Update.|resetwu'
+    '0x800f0831,0x800f0988,0x800f0986|A|Windows Update|Paquet de mise à jour manquant ou abîmé.|Réparer Windows (DISM + SFC) puis Windows Update.|dismsfc'
+    '0x8024402c,0x8024401c,0x80244017|A|Windows Update|Serveurs de mise à jour injoignables (proxy, DNS).|Réparer le réseau, désactiver le proxy/VPN, puis relancer.|network'
+    '0x80244022,0x8024402f|I|Windows Update|Serveur de mise à jour momentanément indisponible.|Réessayer plus tard.|wu'
+    '0x80240034,0x8024a105,0x80240fff,0x8024200d,0x80246008,0x800705b4|A|Windows Update|Téléchargement ou installation de la mise à jour échoué.|Réparer Windows Update puis relancer la recherche.|resetwu'
+    '0x80072efe,0x80072ee2,0x80072ee7,0x80072efd|A|Réseau|Connexion interrompue ou délai dépassé.|Vérifier Internet, désactiver le VPN/proxy, réparer le réseau.|network'
+    '0x80072f8f|A|Réseau|Erreur de certificat (souvent date et heure fausses).|Régler la date et l''heure automatiquement, puis réessayer.|time'
+    '0x80070035,0x800704cf,0x80070079|A|Réseau|Chemin réseau introuvable ou réseau inaccessible.|Vérifier le câble ou le Wi-Fi, le nom du partage, puis réparer le réseau.|network'
+    '0xc1900101,0xc1900200,0xc1900223|A|Mise à niveau Windows|Mise à niveau annulée (souvent un pilote ou un périphérique USB).|Débrancher les périphériques USB inutiles, mettre à jour les pilotes, libérer 30 Go, puis réessayer.|drivers'
+    '0xc1900208|A|Mise à niveau Windows|Une application incompatible bloque la mise à niveau.|Désinstaller l''antivirus tiers ou l''application signalée, puis réessayer.|programs'
+    '0xc004f074,0xc004c003,0x803f7001,0xc004f213,0xc004c008|A|Activation|Windows n''est pas activé (licence ou serveur introuvable).|Ouvrir l''activation : Résolution des problèmes, ou saisir une clé valide.|activation'
+    '0xc0000005|A|Application|Violation d''accès : le programme a planté.|Mettre à jour le programme ; si plusieurs programmes plantent, réparer Windows et tester la mémoire.|dismsfc'
+    '0xc000007b|A|Application|Mauvais format : DLL 32/64 bits mélangées (Visual C++ ou DirectX manquant).|Installer les Visual C++ Redistributable (x86 et x64) puis réessayer.|vcredist'
+    '0xc0000135|A|Application|.NET Framework ou une DLL manquant.|Installer .NET (le programme indique souvent la version) depuis Microsoft.|dotnet'
+    '0xc0000142|A|Application|Échec d''initialisation d''une DLL.|Réparer Windows (DISM + SFC) puis réinstaller le programme.|dismsfc'
+    '0xc000021a|C|Démarrage|Erreur système fatale au démarrage (Winlogon/CSRSS).|Restaurer un point de restauration ; sinon réparation du démarrage depuis une clé d''installation.|rstrui'
+    '0xc0000225,0xc0000098,0xc0000034|C|Démarrage|Fichier de démarrage (BCD) manquant ou abîmé.|Démarrer sur une clé d''installation Windows > Réparer l''ordinateur > Réparation du démarrage.|guide'
+    '0xc000000e|C|Démarrage|Disque de démarrage introuvable.|Vérifier l''ordre de démarrage dans le BIOS et le branchement du disque.|uefi'
+    '0xc0000185|C|Démarrage|Erreur de lecture du disque au démarrage.|Vérifier le câble et le disque ; sauvegarder vite les données.|chkscan'
+    '0x80131500,0x80073cf3,0x80073d02,0x803f8001|A|Microsoft Store|Erreur du Microsoft Store ou d''installation d''application.|Réinitialiser le cache du Store (wsreset), puis réessayer.|store'
+    '0x887a0005,0x887a0006,0x887a0007|A|Carte graphique|DXGI : la carte graphique a planté ou cessé de répondre.|Réinstaller le pilote graphique officiel, retirer l''overclocking, vérifier l''alimentation.|gpu-driver'
+    '0x11b,0x709,0xbcb|A|Imprimante|Imprimante partagée ou par défaut impossible à utiliser.|Ouvrir les imprimantes, supprimer puis réinstaller l''imprimante avec le pilote du fabricant.|printer'
+)
+
+Add-CodeDb 'bsod' @(
+    '0xa,IRQL_NOT_LESS_OR_EQUAL|C|Écran bleu|Un pilote a accédé à une mauvaise zone mémoire (pilote ou RAM).|Mettre à jour les pilotes, retirer l''overclocking/XMP, tester la mémoire.|drivers'
+    '0xd1,DRIVER_IRQL_NOT_LESS_OR_EQUAL|C|Écran bleu|Pilote défectueux (souvent réseau, Wi-Fi ou carte graphique).|Mettre à jour les pilotes réseau et graphique.|drivers'
+    '0x1a,MEMORY_MANAGEMENT|C|Écran bleu|Erreur de gestion de la mémoire (RAM souvent).|Tester la mémoire ; désactiver XMP/EXPO ; tester les barrettes une par une.|mdsched'
+    '0x50,PAGE_FAULT_IN_NONPAGED_AREA|C|Écran bleu|Accès à une mémoire invalide (RAM, pilote ou antivirus).|Tester la mémoire, mettre à jour les pilotes, désinstaller l''antivirus tiers.|mdsched'
+    '0x3b,SYSTEM_SERVICE_EXCEPTION|C|Écran bleu|Exception dans un service système (souvent pilote graphique).|Mettre à jour les pilotes, surtout le graphique ; réparer Windows.|drivers'
+    '0x7e,SYSTEM_THREAD_EXCEPTION_NOT_HANDLED|C|Écran bleu|Un pilote a planté.|Mettre à jour les pilotes ; le nom du fichier .sys indique le pilote fautif.|drivers'
+    '0x1e,KMODE_EXCEPTION_NOT_HANDLED|C|Écran bleu|Erreur d''un pilote en mode noyau.|Mettre à jour les pilotes et le BIOS.|drivers'
+    '0xef,CRITICAL_PROCESS_DIED|C|Écran bleu|Un processus essentiel de Windows s''est arrêté.|Réparer Windows (DISM + SFC) et vérifier le disque.|dismsfc'
+    '0x7b,INACCESSIBLE_BOOT_DEVICE|C|Écran bleu|Le disque de démarrage est inaccessible (mode SATA changé, pilote, disque).|Remettre le mode SATA d''origine (AHCI/RAID) dans le BIOS ; vérifier le disque.|uefi'
+    '0xed,UNMOUNTABLE_BOOT_VOLUME|C|Écran bleu|Volume de démarrage illisible.|Réparer le disque (chkdsk au redémarrage).|chkfull'
+    '0x124,WHEA_UNCORRECTABLE_ERROR|C|Écran bleu|Erreur matérielle (processeur, température, alimentation, overclocking).|Retirer l''overclocking, remettre le BIOS par défaut, vérifier températures et alimentation.|uefi'
+    '0x101,CLOCK_WATCHDOG_TIMEOUT|C|Écran bleu|Le processeur ne répond plus (instabilité, BIOS).|Mettre à jour le BIOS, retirer l''overclocking.|board-site'
+    '0x9c,MACHINE_CHECK_EXCEPTION|C|Écran bleu|Erreur matérielle grave du processeur.|BIOS par défaut, vérifier refroidissement et alimentation.|uefi'
+    '0x133,DPC_WATCHDOG_VIOLATION|C|Écran bleu|Un pilote bloque le système (souvent SSD/stockage).|Mettre à jour le firmware du SSD et les pilotes de stockage/chipset.|drivers'
+    '0x9f,DRIVER_POWER_STATE_FAILURE|C|Écran bleu|Pilote bloqué lors de la mise en veille.|Mettre à jour les pilotes ; désactiver le démarrage rapide.|drivers'
+    '0x116,VIDEO_TDR_FAILURE|C|Écran bleu|La carte graphique ne répond plus.|Réinstaller le pilote graphique, retirer l''overclocking GPU, vérifier l''alimentation.|gpu-driver'
+    '0x119,VIDEO_SCHEDULER_INTERNAL_ERROR|C|Écran bleu|Erreur du pilote graphique.|Réinstaller le pilote graphique officiel.|gpu-driver'
+    '0x139,KERNEL_SECURITY_CHECK_FAILURE|C|Écran bleu|Corruption détectée (pilote ou RAM).|Mettre à jour les pilotes, tester la mémoire.|drivers'
+    '0x19,BAD_POOL_HEADER|C|Écran bleu|Corruption de la mémoire (pilote, RAM, antivirus).|Tester la mémoire, désinstaller l''antivirus tiers, mettre à jour les pilotes.|mdsched'
+    '0xc2,BAD_POOL_CALLER|C|Écran bleu|Un pilote a mal utilisé la mémoire.|Mettre à jour les pilotes.|drivers'
+    '0xc5,DRIVER_CORRUPTED_EXPOOL|C|Écran bleu|Un pilote a corrompu la mémoire.|Mettre à jour les pilotes.|drivers'
+    '0xd5,DRIVER_PAGE_FAULT_IN_FREED_SPECIAL_POOL|C|Écran bleu|Un pilote a utilisé une mémoire déjà libérée.|Mettre à jour les pilotes.|drivers'
+    '0xfc,ATTEMPTED_EXECUTE_OF_NOEXECUTE_MEMORY|C|Écran bleu|Un pilote a exécuté une zone mémoire interdite.|Mettre à jour les pilotes, analyser le PC (onglet Sécurité).|drivers'
+    '0x24,NTFS_FILE_SYSTEM|C|Écran bleu|Erreur du système de fichiers NTFS.|Réparer le disque (chkdsk au redémarrage).|chkfull'
+    '0x7a,KERNEL_DATA_INPAGE_ERROR|C|Écran bleu|Lecture impossible depuis le disque (disque, câble, RAM).|Vérifier le disque et son câble, tester la mémoire.|chkfull'
+    '0xf4,CRITICAL_OBJECT_TERMINATION|C|Écran bleu|Processus critique arrêté (souvent le disque).|Vérifier le disque et son câble.|chkscan'
+    '0x154,UNEXPECTED_STORE_EXCEPTION|C|Écran bleu|Erreur du stockage (SSD/disque).|Vérifier le disque, mettre à jour le firmware du SSD.|chkscan'
+    '0x7f,UNEXPECTED_KERNEL_MODE_TRAP|C|Écran bleu|Erreur matérielle ou overclocking.|Retirer l''overclocking, tester la mémoire.|mdsched'
+    '0x109,CRITICAL_STRUCTURE_CORRUPTION|C|Écran bleu|Structure du noyau corrompue (RAM ou pilote).|Tester la mémoire, mettre à jour les pilotes.|mdsched'
+    '0xc4,DRIVER_VERIFIER_DETECTED_VIOLATION|C|Écran bleu|Le vérificateur de pilotes est activé et a détecté un pilote fautif.|Désactiver le vérificateur de pilotes (verifier /reset) puis mettre à jour le pilote.|verifier'
+    '0xe2,MANUALLY_INITIATED_CRASH|I|Écran bleu|Plantage provoqué volontairement (clavier ou outil).|Rien à faire.|none'
+)
+
+Add-CodeDb 'device' @(
+    '1|A|Gestionnaire de périphériques|Périphérique mal configuré (pilote absent ou incorrect).|Réinstaller le pilote du périphérique.|drivers'
+    '3|A|Gestionnaire de périphériques|Pilote corrompu ou mémoire insuffisante.|Désinstaller le périphérique puis rechercher les pilotes.|drivers'
+    '10|A|Gestionnaire de périphériques|Le périphérique ne peut pas démarrer.|Mettre à jour ou réinstaller le pilote (site du fabricant).|drivers'
+    '12|A|Gestionnaire de périphériques|Ressources insuffisantes (conflit).|Désactiver un périphérique en conflit ; mettre à jour le BIOS.|devmgr'
+    '14|I|Gestionnaire de périphériques|Redémarrage nécessaire.|Redémarrer le PC.|reboot'
+    '18|A|Gestionnaire de périphériques|Pilotes à réinstaller.|Réinstaller le pilote.|drivers'
+    '19|A|Gestionnaire de périphériques|Informations du registre incomplètes ou abîmées.|Désinstaller le périphérique puis rechercher les modifications ; réparer Windows.|devmgr'
+    '21|I|Gestionnaire de périphériques|Windows est en train de retirer le périphérique.|Attendre puis redémarrer.|reboot'
+    '22|I|Gestionnaire de périphériques|Périphérique désactivé.|Clic droit > Activer le périphérique.|devmgr'
+    '24|A|Gestionnaire de périphériques|Périphérique absent ou mal branché.|Vérifier le branchement ; débrancher puis rebrancher.|devmgr'
+    '28|A|Gestionnaire de périphériques|Pilote non installé.|Rechercher les pilotes (Windows Update ou site du fabricant).|wu-drivers'
+    '29|A|Gestionnaire de périphériques|Désactivé dans le BIOS.|Activer le périphérique dans le BIOS.|uefi'
+    '31|A|Gestionnaire de périphériques|Windows ne peut pas charger le pilote.|Réinstaller le pilote.|drivers'
+    '32|A|Gestionnaire de périphériques|Service du pilote désactivé.|Réinstaller le pilote.|drivers'
+    '33,34,35,36|A|Gestionnaire de périphériques|Problème de ressources ou de BIOS.|Mettre à jour le BIOS de la carte mère.|board-site'
+    '37,38,39,40,41|A|Gestionnaire de périphériques|Le pilote ne se charge pas ou est abîmé.|Désinstaller le périphérique puis réinstaller le pilote du fabricant.|drivers'
+    '42|I|Gestionnaire de périphériques|Périphérique en double.|Redémarrer le PC.|reboot'
+    '43|A|Gestionnaire de périphériques|Windows a arrêté le périphérique car il a signalé un problème.|Réinstaller le pilote ; pour une carte graphique : pilote officiel, câble, alimentation ; pour l''USB : autre port.|drivers'
+    '44,47|I|Gestionnaire de périphériques|Périphérique arrêté ou préparé pour le retrait.|Débrancher puis rebrancher, ou redémarrer.|reboot'
+    '45|I|Gestionnaire de périphériques|Périphérique non connecté actuellement.|Normal s''il est débranché.|none'
+    '48|A|Gestionnaire de périphériques|Pilote bloqué car incompatible.|Installer un pilote récent compatible avec cette version de Windows.|wu-drivers'
+    '49|A|Gestionnaire de périphériques|Registre système trop volumineux.|Réparer Windows (DISM + SFC).|dismsfc'
+    '52|A|Gestionnaire de périphériques|Signature numérique du pilote non valide.|Installer le pilote signé depuis Windows Update ou le site du fabricant.|wu-drivers'
+)
+
+Add-CodeDb 'event' @(
+    '41|C|Événement (Kernel-Power)|Le PC s''est arrêté brutalement (coupure, plantage, alimentation).|Voir le moniteur de fiabilité ; vérifier l''alimentation et la température.|reliability'
+    '6008|A|Événement (EventLog)|L''arrêt précédent était inattendu.|Voir le moniteur de fiabilité pour la cause.|reliability'
+    '1001|A|Événement (BugCheck / WER)|Écran bleu ou rapport de plantage enregistré.|Ouvrir le moniteur de fiabilité ; le code d''arrêt indique la cause.|reliability'
+    '1000,1002|A|Événement (Application)|Une application a planté ou ne répondait plus.|Mettre à jour les applications.|apps-update'
+    '7000,7009,7011,7023,7024,7031,7034|A|Événement (Services)|Un service n''a pas démarré ou s''est arrêté.|Ouvrir les services et vérifier celui indiqué ; mettre à jour ou réinstaller le programme associé.|services'
+    '10016,10010|I|Événement (DCOM)|Avertissement interne de Windows sans conséquence.|Rien à faire : à ignorer.|none'
+    '129,153|A|Événement (stockage)|Le disque a mis trop de temps à répondre.|Mettre à jour le firmware du SSD et les pilotes de stockage ; désactiver l''économie d''énergie PCI Express.|aspm'
+    '7,11,51,157|C|Événement (disque)|Erreur de lecture/écriture sur le disque.|Sauvegarder les données, vérifier le disque et son câble.|chkscan'
+    '55,98|A|Événement (NTFS)|Système de fichiers abîmé.|Réparer le disque (chkdsk au redémarrage).|chkfull'
+    '4101|A|Événement (Display)|Le pilote graphique a cessé de répondre puis a récupéré.|Réinstaller le pilote graphique officiel, retirer l''overclocking.|gpu-driver'
+    '17,18,19,47|A|Événement (WHEA)|Erreur matérielle signalée (processeur, mémoire, PCI Express).|Retirer l''overclocking, mettre à jour le BIOS, tester la mémoire.|uefi'
+    '37|I|Événement (processeur)|Fréquence du processeur limitée (souvent chaleur).|Dépoussiérer, vérifier le refroidissement et le mode d''alimentation.|power'
+    '1014|I|Événement (DNS)|Délai de résolution DNS dépassé.|Réparer le réseau si c''est fréquent.|network'
+    '219|A|Événement (Kernel-PnP)|Un pilote ne s''est pas chargé.|Analyser les pilotes.|drivers'
+    '4625|A|Événement (sécurité)|Échec d''ouverture de session (mauvais mot de passe).|Normal si c''est une erreur de saisie ; s''il y en a beaucoup, vérifier les accès à distance.|none'
+)
+
+Add-CodeDb 'mysql' @(
+    '1045|A|MySQL / MariaDB|Accès refusé : utilisateur ou mot de passe incorrect.|Vérifier l''utilisateur et le mot de passe dans la configuration du programme.|none'
+    '1049|A|MySQL / MariaDB|Base de données inconnue.|Créer la base ou corriger son nom dans la configuration.|none'
+    '1054|A|MySQL / MariaDB|Colonne inconnue : la base n''est pas à la même version que le programme.|Appliquer les mises à jour SQL correspondant à la version du programme.|claude'
+    '1062|I|MySQL / MariaDB|Entrée en double : la ligne existe déjà (clé primaire).|Sans gravité si c''est au démarrage. Sinon supprimer le doublon ou utiliser INSERT IGNORE / REPLACE.|claude'
+    '1064|A|MySQL / MariaDB|Erreur de syntaxe SQL : la requête ne correspond pas à la base (version différente, fichier .sql abîmé).|Mettre la base et le programme à la même version (appliquer les mises à jour SQL), ou corriger le fichier .sql.|claude'
+    '1146|A|MySQL / MariaDB|Table inexistante : base incomplète ou pas à jour.|Importer les fichiers SQL de base puis les mises à jour.|claude'
+    '1215,1216,1217,1451,1452|A|MySQL / MariaDB|Contrainte de clé étrangère non respectée.|Insérer d''abord les lignes parentes, ou vérifier l''ordre d''import.|claude'
+    '1205,1213|A|MySQL / MariaDB|Verrou : délai dépassé ou interblocage.|Relancer l''opération ; éviter les traitements simultanés.|none'
+    '1366,1292,1067,1406|A|MySQL / MariaDB|Valeur refusée (mode strict, date, encodage ou longueur).|Corriger la donnée ou adapter sql_mode du serveur.|claude'
+    '1040|A|MySQL / MariaDB|Trop de connexions.|Augmenter max_connections ou fermer les connexions inutiles.|none'
+    '1153,2006|A|MySQL / MariaDB|Paquet trop gros ou connexion perdue.|Augmenter max_allowed_packet dans my.ini puis redémarrer le service MySQL.|services'
+    '2002,2003,2013|A|MySQL / MariaDB|Serveur MySQL injoignable (service arrêté, port 3306 bloqué).|Démarrer le service MySQL/MariaDB et vérifier le pare-feu.|services'
+)
+
+Add-CodeDb 'http' @(
+    '400|A|Web (HTTP)|Requête incorrecte.|Vérifier l''adresse ou les paramètres envoyés.|none'
+    '401,403|A|Web (HTTP)|Accès refusé (identifiants ou droits).|Se reconnecter ou vérifier la clé/le compte.|none'
+    '404|A|Web (HTTP)|Page ou fichier introuvable.|Vérifier l''adresse.|none'
+    '408,504|A|Web (HTTP)|Délai dépassé.|Réessayer ; vérifier la connexion.|network'
+    '429|I|Web (HTTP)|Trop de requêtes.|Patienter avant de réessayer.|none'
+    '500,502,503|I|Web (HTTP)|Erreur du serveur distant.|Réessayer plus tard : le problème vient du site.|none'
+)
+
+# Messages sans code : motif → explication
+$MsgPatterns = @(
+    @{ R = 'Duplicate entry'; Sev = 'I'; T = 'Base de données'; S = 'Entrée en double : la ligne existe déjà.'; F = 'Sans gravité au démarrage ; sinon supprimer le doublon.'; A = 'claude' }
+    @{ R = 'SQL syntax|parsing SQL|syntax error'; Sev = 'A'; T = 'Base de données'; S = 'Requête SQL refusée : la base et le programme ne sont pas à la même version.'; F = 'Mettre la base de données à jour avec les fichiers SQL de la version du programme.'; A = 'claude' }
+    @{ R = "does ?n[o']t exist|not exist|n'existe pas|doesn't exist"; Sev = 'I'; T = 'Donnée manquante'; S = 'Référence vers une donnée absente (table, fichier ou identifiant).'; F = 'En général un avertissement sans gravité. Pour le faire disparaître : mettre les données (base, fichiers) à la même version que le programme.'; A = 'claude' }
+    @{ R = 'access (is )?denied|accès refusé|permission denied|unauthorized'; Sev = 'A'; T = 'Droits'; S = 'Accès refusé.'; F = 'Lancer en administrateur, vérifier les droits du dossier ou les identifiants.'; A = 'claude' }
+    @{ R = 'timed? ?out|délai d.attente|time-out'; Sev = 'A'; T = 'Délai dépassé'; S = 'Une opération a pris trop de temps (réseau, disque ou serveur).'; F = 'Vérifier la connexion et que le serveur/service visé fonctionne.'; A = 'network' }
+    @{ R = 'out of memory|mémoire insuffisante|OutOfMemory|cannot allocate'; Sev = 'C'; T = 'Mémoire'; S = 'Mémoire insuffisante.'; F = 'Fermer des programmes, augmenter le fichier d''échange, tester la RAM.'; A = 'mdsched' }
+    @{ R = 'no space left|disk full|espace disque insuffisant|not enough (disk )?space'; Sev = 'C'; T = 'Disque'; S = 'Disque plein.'; F = 'Libérer de la place (onglet Espace disque).'; A = 'temp' }
+    @{ R = 'connection refused|actively refused|refusé la connexion|could not connect|unable to connect|can.t connect'; Sev = 'A'; T = 'Connexion'; S = 'Connexion impossible : le service visé n''est pas démarré ou est bloqué.'; F = 'Démarrer le service (ex. MySQL), vérifier le port et le pare-feu.'; A = 'services' }
+    @{ R = 'certificate|certificat|SSL|TLS handshake'; Sev = 'A'; T = 'Sécurité'; S = 'Erreur de certificat.'; F = 'Mettre la date et l''heure à jour automatiquement ; mettre le programme à jour.'; A = 'time' }
+    @{ R = '\.dll|failed to load|could not load|unable to load|module introuvable'; Sev = 'A'; T = 'Fichier manquant'; S = 'Un composant (DLL ou module) n''a pas pu être chargé.'; F = 'Installer les Visual C++ Redistributable, puis réinstaller le programme.'; A = 'vcredist' }
+    @{ R = 'corrupt|corrompu|endommagé'; Sev = 'A'; T = 'Fichier abîmé'; S = 'Données ou fichier corrompu.'; F = 'Réparer Windows (DISM + SFC) et vérifier le disque ; réinstaller le programme concerné.'; A = 'dismsfc' }
+    @{ R = 'crash|segmentation fault|access violation|stack overflow|unhandled exception|plantage'; Sev = 'C'; T = 'Plantage'; S = 'Le programme a planté.'; F = 'Mettre le programme à jour ; donner le message à Claude pour une analyse détaillée.'; A = 'claude' }
+    @{ R = 'not found|introuvable|missing|manquant'; Sev = 'A'; T = 'Élément introuvable'; S = 'Un fichier, réglage ou élément attendu est introuvable.'; F = 'Vérifier le chemin et l''installation du programme.'; A = 'claude' }
+    @{ R = 'wrong|ignored|ignoré|incompatible|non-existing|not be triggered|probably needs|is required|but no |incohérent'; Sev = 'I'; T = 'Donnée incohérente'; S = 'Donnée incohérente ou incomplète : le programme l''ignore.'; F = 'Sans gravité en général. Pour la faire disparaître : mettre les données (base de données, fichiers) à la même version que le programme.'; A = 'claude' }
+    @{ R = 'deprecated|obsolète'; Sev = 'I'; T = 'Avertissement'; S = 'Fonction ou réglage obsolète.'; F = 'Sans conséquence immédiate ; mettre à jour la configuration à l''occasion.'; A = 'none' }
+)
+
+function ConvertTo-Int32([long]$v) { if ($v -gt 0x7FFFFFFF) { [int]($v - 0x100000000) } else { [int]$v } }
+
+function Get-WinMessage([long]$Code) {
+    try { $m = (New-Object ComponentModel.Win32Exception (ConvertTo-Int32 $Code)).Message } catch { return '' }
+    if (-not $m -or $m -match 'Unknown error|Erreur inconnue|inconnue \(0x') { '' } else { $m.Trim() }
+}
+
+function Get-CodeEntry([string]$Kind, [string]$Key) { $CodeDb["$Kind|$($Key.ToLower())"] }
+
+function Get-ErrorAnalysis {
+    param([string]$Text)
+    $found = [ordered]@{}
+    $lines = @($Text -split "`r?`n" | Where-Object { $_.Trim() })
+    if ($lines.Count -gt 50000) { $lines = $lines[-50000..-1] }
+    $single = ($lines.Count -eq 1 -and $lines[0].Trim().Length -le 40)
+
+    $add = {
+        param($Key, $Code, $E, [string]$Line, [string]$SensOverride)
+        if (-not $found.Contains($Key)) {
+            $found[$Key] = [pscustomobject]@{ Code = $Code; E = $E; Sens = $(if ($SensOverride) { $SensOverride } else { $E.Sens }); Nb = 0; Lignes = (New-Object System.Collections.ArrayList) }
+        }
+        $f = $found[$Key]; $f.Nb++
+        if ($f.Lignes.Count -lt 5 -and $Line) { [void]$f.Lignes.Add($Line.Trim().Substring(0, [math]::Min(400, $Line.Trim().Length))) }
+    }
+
+    foreach ($line in $lines) {
+        $hit = $false
+        # Codes hexadécimaux : 0x80070005, 0xC000021A, 0x0000007E, ou 80070005 isolé
+        $hexes = @([regex]::Matches($line, '(?i)\b0x([0-9a-f]{1,8})\b') | ForEach-Object { $_.Groups[1].Value })
+        if ($single -or $line -match '(?i)code|erreur|error|échec|fail|hresult|status') {
+            $hexes += @([regex]::Matches($line, '(?i)(?<![\w-])([8c][0-9a-f]{7})(?![\w-])') | ForEach-Object { $_.Groups[1].Value })
+        }
+        foreach ($h in ($hexes | Select-Object -Unique)) {
+            $v = [Convert]::ToInt64($h, 16)
+            if (($v -band 0xF0000000L) -eq 0x10000000 -and $v -lt 0x10001000) { $v = $v -band 0x0FFFFFFF }  # 0x1000007E = 0x7E
+            $k = '0x' + $v.ToString('x')
+            $e = $null
+            if ($v -lt 0x1000) { $e = Get-CodeEntry 'bsod' $k }
+            if (-not $e) { $e = Get-CodeEntry 'hex' $k }
+            if ($e) { & $add "hex|$k" $k.ToUpper().Replace('0X', '0x') $e $line; $hit = $true; continue }
+            if ($v -ge 0x80000000L) {
+                $msg = if (($v -band 0xFFFF0000L) -eq 0x80070000L) { Get-WinMessage ($v -band 0xFFFF) } else { Get-WinMessage $v }
+                $type = if (($v -band 0xF0000000L) -eq 0xC0000000L) { 'Windows (NTSTATUS)' } else { 'Windows (HRESULT)' }
+                $e = [pscustomobject]@{ Sev = 'A'; Type = $type; Sens = $(if ($msg) { $msg } else { 'Code non répertorié dans la base de PC Inspecteur.' }); Sol = 'Rechercher ce code sur le web ou demander à Claude avec le message complet.'; Fix = 'codesearch' }
+                & $add "hex|$k" $k.ToUpper().Replace('0X', '0x') $e $line; $hit = $true
+            }
+        }
+        # Noms d'écran bleu : IRQL_NOT_LESS_OR_EQUAL…
+        $nameSrc = if ($single) { $line.ToUpper() } else { $line }
+        foreach ($m in [regex]::Matches($nameSrc, '\b[A-Z][A-Z0-9_]{7,}\b')) {
+            $e = Get-CodeEntry 'bsod' $m.Value
+            if ($e) { & $add "bsod|$($m.Value)" $m.Value $e $line; $hit = $true }
+        }
+        # Gestionnaire de périphériques : « Code 43 »
+        $devCtx = ($single -or $line -match '(?i)périph|device|gestionnaire|pilote|driver|usb|carte')
+        if ($devCtx -and $line -match '(?i)\bcode\s*\(?\s*(\d{1,2})\b') {
+            $e = Get-CodeEntry 'device' $matches[1]
+            if ($e) { & $add "device|$($matches[1])" "Code $($matches[1])" $e $line; $hit = $true }
+        }
+        # Observateur d'événements : « ID d'événement 41 », « Event ID 41 »
+        if ($line -match "(?i)(?:event\s*id|eventid|id\s+(?:d'|de l')\s*événement|événement\s*(?:id)?)\s*[:=#]?\s*(\d{1,5})\b") {
+            $e = Get-CodeEntry 'event' $matches[1]
+            if ($e) { & $add "event|$($matches[1])" "Événement $($matches[1])" $e $line; $hit = $true }
+        }
+        # MySQL / MariaDB : « [1062] », « ERROR 1064 »
+        foreach ($m in [regex]::Matches($line, '(?i)(?:\[(\d{4})\]|\berror\s*:?\s*(\d{4})\b)')) {
+            $n = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
+            $e = Get-CodeEntry 'mysql' $n
+            if ($e) { & $add "mysql|$n" "MySQL $n" $e $line; $hit = $true }
+        }
+        # HTTP : « HTTP 404 », « status 503 »
+        if ($line -match '(?i)\b(?:http(?:/\d\.\d)?|status(?:\s*code)?)\s*[:=]?\s*([45]\d\d)\b') {
+            $e = Get-CodeEntry 'http' $matches[1]
+            if ($e) { & $add "http|$($matches[1])" "HTTP $($matches[1])" $e $line; $hit = $true }
+        }
+        # Erreur Win32 en décimal : « erreur 5 », « error code 87 »
+        if (-not $hit -and $line -match "(?i)(?:code d'erreur|error code|erreur|error)\s*[:=#]?\s*(\d{1,5})\b") {
+            $n = [int]$matches[1]; $msg = Get-WinMessage $n
+            if ($msg) {
+                $e = [pscustomobject]@{ Sev = 'A'; Type = 'Windows (Win32)'; Sens = $msg; Sol = 'Le message indique la cause ; rechercher le code avec le nom du programme ou demander à Claude.'; Fix = 'codesearch' }
+                & $add "win32|$n" "Erreur $n" $e $line; $hit = $true
+            }
+        }
+        # Nombre seul tapé dans la zone : toutes les interprétations possibles
+        if ($single -and $line.Trim() -match '^\d{1,5}$') {
+            $n = $line.Trim()
+            foreach ($kind in 'device', 'event', 'mysql', 'http') {
+                $e = Get-CodeEntry $kind $n
+                if ($e -and -not $found.Contains("$kind|$n")) { & $add "$kind|$n" "$n" $e $line; $hit = $true }
+            }
+            $msg = if ($hit) { '' } else { Get-WinMessage ([int]$n) }
+            if ($msg) { & $add "win32|$n" "$n" ([pscustomobject]@{ Sev = 'A'; Type = 'Windows (Win32)'; Sens = $msg; Sol = 'Rechercher le code avec le nom du programme ou demander à Claude.'; Fix = 'codesearch' }) $line; $hit = $true }
+        }
+        if ($hit) { continue }
+
+        # Lignes sans code : regroupées par modèle (les nombres sont remplacés par #)
+        $tpl = ($line.Trim() -replace '\d+', '#' -replace '\s+', ' ')
+        if ($tpl.Length -gt 160) { $tpl = $tpl.Substring(0, 160) }
+        $p = $MsgPatterns | Where-Object { $line -match "(?i)$($_.R)" } | Select-Object -First 1
+        if ($p) {
+            $e = [pscustomobject]@{ Sev = $p.Sev; Type = $p.T; Sens = $p.S; Sol = $p.F; Fix = $p.A }
+            & $add "msg|$tpl" '—' $e $line $tpl
+        } else {
+            $isErr = $line -match '(?i)error|erreur|fail|échec|exception|fatal|critical|critique|warn|avertissement|invalid|non valide|unable|impossible'
+            $e = [pscustomobject]@{ Sev = $(if ($isErr) { 'A' } else { 'I' }); Type = 'Message'; Sens = 'Message non reconnu.'; Sol = 'Demander à Claude : le message lui est envoyé pour analyse.'; Fix = 'claude' }
+            & $add "msg|$tpl" '—' $e $line $tpl
+        }
+    }
+
+    $sevName = @{ C = 'Critique'; A = 'Avertissement'; I = 'Info' }
+    $rows = foreach ($f in $found.Values) {
+        $sev = $sevName["$($f.E.Sev)"]; if (-not $sev) { $sev = 'Avertissement' }
+        $fixKey = if ($f.E.Fix -and $Fixes.ContainsKey($f.E.Fix)) { $f.E.Fix } else { 'claude' }
+        $title = if ($f.Code -ne '—') { "$($f.Code) · $($f.E.Type)" } else { $f.E.Type }
+        $lbl = switch ($fixKey) { 'none' { '—' } 'claude' { '🤖 Analyser' } 'codesearch' { '🔎 Rechercher' } default { if ($Fixes[$fixKey].Run) { '🔧 Corriger' } else { '📋 Comment faire' } } }
+        [pscustomobject]@{
+            Icone = $SevIcon[$sev]; Gravite = $sev; Code = $f.Code; Type = $f.E.Type
+            Signification = $(if ($f.Code -eq '—') { "$($f.E.Sens)`n« $($f.Sens) »" } else { $f.Sens })
+            Solution = $f.E.Sol; Nb = $f.Nb
+            Source = $title; Probleme = $f.Sens; Message = ($f.Lignes -join "`n")
+            Action = $fixKey; Target = ''; ActionLabel = $lbl; HasAction = ($fixKey -ne 'none')
+            Rang = @{ Critique = 0; Avertissement = 1; Info = 2 }[$sev]; Connu = [int]($f.Code -ne '—')
+        }
+    }
+    @($rows | Sort-Object Rang, @{ Expression = 'Connu'; Descending = $true }, @{ Expression = 'Nb'; Descending = $true } | Select-Object -First 300)
+}
+
+function Start-CodeAnalysis {
+    $t = $Ui.TxtCodeInput.Text
+    if (-not $t.Trim()) { Set-Status 'Coller ou taper un code d''erreur (ex. 0x80070005, Code 43, IRQL_NOT_LESS_OR_EQUAL) ou un journal.'; return }
+    $Window.Cursor = 'Wait'
+    try { $rows = @(Get-ErrorAnalysis $t) } finally { $Window.Cursor = $null }
+    $script:CodeRows = $rows
+    $Ui.GridCodes.ItemsSource = $rows
+    $nLines = @($t -split "`r?`n" | Where-Object { $_.Trim() }).Count
+    $known = @($rows | Where-Object { $_.Connu }).Count
+    $Ui.TxtCodeSummary.Text = if ($rows.Count) {
+        "$nLines ligne(s) analysée(s) : $known code(s) reconnu(s), $($rows.Count - $known) type(s) de message. Cliquer sur « Solution directe » pour le détail, ou « Demander à Claude » pour une analyse complète."
+    } else { "Aucun code ni message d'erreur reconnu dans ces $nLines ligne(s). Essayer « Demander à Claude » ou « Rechercher sur le web »." }
+    Set-Status 'Analyse des codes erreur terminée.'
+}
+
+function Get-CodeSummaryText {
+    $t = $Ui.TxtCodeInput.Text.Trim()
+    if ($script:CodeRows -and @($script:CodeRows).Count -gt 0) {
+        $s = (@($script:CodeRows) | Select-Object -First 40 | ForEach-Object { "- [$($_.Nb) fois] $($_.Code) $($_.Type) : $(($_.Message -split "`n")[0])" }) -join "`n"
+    } else { $s = $t }
+    if ($s.Length -gt 5500) { $s = $s.Substring(0, 5500) + "`n[…]" }
+    $s
+}
+
+$Ui.BtnCodeAnalyze.Add_Click({ Start-CodeAnalysis })
+$Ui.TxtCodeInput.Add_KeyDown({ param($s, $e) if ($e.Key -eq 'Return' -and ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control)) { $e.Handled = $true; Start-CodeAnalysis } })
+$Ui.BtnCodePaste.Add_Click({ if ([System.Windows.Clipboard]::ContainsText()) { $Ui.TxtCodeInput.Text = [System.Windows.Clipboard]::GetText(); Start-CodeAnalysis } else { Set-Status 'Le presse-papiers ne contient pas de texte.' } })
+$Ui.BtnCodeFile.Add_Click({
+    $d = New-Object Microsoft.Win32.OpenFileDialog
+    $d.Title = 'Ouvrir un fichier journal'; $d.Filter = 'Journaux et textes (*.log;*.txt;*.err;*.out;*.csv)|*.log;*.txt;*.err;*.out;*.csv|Tous les fichiers (*.*)|*.*'
+    if ($d.ShowDialog($Window)) {
+        try {
+            $fs = [IO.File]::Open($d.FileName, 'Open', 'Read', 'ReadWrite')
+            try {
+                $max = 8MB; if ($fs.Length -gt $max) { [void]$fs.Seek(-$max, 'End') }
+                $txt = (New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8, $true)).ReadToEnd()
+            } finally { $fs.Dispose() }
+            $Ui.TxtCodeInput.Text = $txt
+            Start-CodeAnalysis
+            if ((Get-Item -LiteralPath $d.FileName).Length -gt 8MB) { Set-Status 'Fichier volumineux : seule la fin (8 Mo, les erreurs les plus récentes) a été analysée.' }
+        } catch { Set-Status "Lecture impossible : $($_.Exception.Message)" }
+    }
+})
+$Ui.BtnCodeClear.Add_Click({ $Ui.TxtCodeInput.Text = ''; $Ui.GridCodes.ItemsSource = $null; $script:CodeRows = $null; $Ui.TxtCodeSummary.Text = '' })
+$Ui.BtnCodeClaude.Add_Click({
+    if (-not $Ui.TxtCodeInput.Text.Trim()) { Set-Status 'Rien à analyser.'; return }
+    if (-not $script:CodeRows) { Start-CodeAnalysis }
+    Show-Claude ("Voici des codes ou messages d'erreur (regroupés, avec leur nombre d'apparitions) :`n" + (Get-CodeSummaryText) + "`n`nExplique ce que signifient ces erreurs, lesquelles sont graves et lesquelles sont sans importance, et donne la solution pas à pas pour chacune.")
+})
+$Ui.BtnCodeWeb.Add_Click({
+    $it = $Ui.GridCodes.SelectedItem
+    $q = if ($it) { if ($it.Code -ne '—') { "$($it.Code) $($it.Type) solution" } else { ($it.Message -split "`n")[0] } } else { $Ui.TxtCodeInput.Text.Trim() -split "`r?`n" | Select-Object -First 1 }
+    if ($q) { Start-Process ('https://www.bing.com/search?q=' + [uri]::EscapeDataString($q.Substring(0, [math]::Min(200, $q.Length)))) }
+})
+$Ui.GridCodes.AddHandler([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent, [System.Windows.RoutedEventHandler]{
+    param($s, $e)
+    $it = $e.OriginalSource.DataContext
+    if ($it -and $it.HasAction) { Show-Solution $it }
+})
+$Ui.GridCodes.Add_MouseDoubleClick({ param($s, $e) $it = $s.SelectedItem; if ($it) { Show-Solution $it } })
 
 
 # ---------------------------------------------------------------- Mise à jour du logiciel

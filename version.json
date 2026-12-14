@@ -1,5 +1,5 @@
 {
-  "version": "1.4.2",
-  "sha256": "732a1e91f625852b928571535051c751f416ccc4310f09777fa74d4c7a8bc214",
-  "notes": "Redémarrer sur le BIOS : la consigne est gardée par la carte mère, le BIOS s'ouvre au prochain démarrage même après un arrêt complet (redémarrer, éteindre, ou programmer seulement)."
+  "version": "1.5",
+  "sha256": "a888f4fc724ac475791ebb71da88b9dfdda4c0a32de282705d525f74da448189",
+  "notes": "Nouvel onglet « Codes erreur » : coller un code (Windows, écran bleu, Code 43, événement, MySQL…) ou un journal entier pour obtenir l'explication et la solution."
 }

@@ -79,6 +79,24 @@ Un abonnement Claude Pro ne peut pas servir de clé à un logiciel tiers : c'est
 - Les fichiers se trouvent à côté du script : `composants.json` pour le catalogue et `mes-configs.json` pour les configurations. Avec l'exe, ils sont dans le dossier caché « PC Inspecteur - données » à côté de l'exe, et sont conservés lors des mises à jour de l'exe.
 - Si l'adresse de recherche Idealo change, il suffit de modifier `priceSearchUrl` dans `composants.json`.
 
+## Codes erreur
+
+L'onglet « Codes erreur » explique un code ou un journal et propose la solution. On peut :
+
+- taper un code ;
+- coller un message ou un journal entier ;
+- ouvrir un fichier `.log` ou `.txt`.
+
+Il reconnaît :
+
+- les codes Windows (`0x80070005`, `0xC000021A`…), y compris ceux de Windows Update, de l'activation et du Microsoft Store ;
+- les écrans bleus (`0x0000007E`, `IRQL_NOT_LESS_OR_EQUAL`…) ;
+- les codes du Gestionnaire de périphériques (`Code 43`…) ;
+- les ID d'événements (`ID d'événement 41`…) ;
+- les erreurs MySQL / MariaDB (`[1062]`, `ERROR 1064`…) et les codes HTTP.
+
+Les lignes sans code sont regroupées par type de message (les nombres sont ignorés), avec leur nombre d'apparitions. Le bouton « Solution directe » applique la correction quand elle existe. « Demander à Claude » envoie le résumé à l'assistant pour une analyse complète.
+
 ## Redémarrer sur le BIOS
 
 Le bouton « ⚙ Redémarrer sur le BIOS », en haut de la fenêtre, propose :
