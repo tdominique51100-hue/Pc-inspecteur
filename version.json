@@ -1,5 +1,5 @@
 {
   "version": "1.6",
-  "sha256": "9813c174b73846c4ab4219d2473fa611189659aab33dc82bf544c5ff8769925b",
+  "sha256": "9fb17905f4e038114deadc92100f3abce0fff04097f2101f18bcc0b64b96a48c",
   "notes": "Configurateur : catalogue vérifié sur les fiches des fabricants (25 corrections), bouton « Fiche » vers la page officielle de chaque pièce, nouveaux contrôles (épaisseur et connecteurs de la carte graphique, hauteur des barrettes sous le ventirad, longueur de l'alimentation, ports SATA, 4 barrettes DDR5). Vos prix saisis sont conservés."
 }
