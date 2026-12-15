@@ -23,7 +23,7 @@ $ScriptDir  = if ($AppDir) { $AppDir } else { Split-Path -Parent $ScriptPath }
 if (-not $DataDir) { $DataDir = $ScriptDir }
 try { if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null } } catch { $DataDir = $ScriptDir }
 $AppName    = 'PC Inspecteur'
-$AppVersion = '1.5'
+$AppVersion = '1.6'
 
 # ---------------------------------------------------------------------------
 #  Élévation administrateur + mode STA (obligatoire pour WPF)
@@ -1195,6 +1195,26 @@ function Get-SuspectReport {
 $DbPath = Join-Path $DataDir 'composants.json'
 if (-not (Test-Path $DbPath) -and (Test-Path (Join-Path $ScriptDir 'composants.json'))) { Copy-Item (Join-Path $ScriptDir 'composants.json') $DbPath -ErrorAction SilentlyContinue }
 if (-not (Test-Path $DbPath)) { $DbPath = Join-Path $ScriptDir 'composants.json' }
+# Catalogue d'origine livré avec cette version (composants-origine.json extrait par l'exe à chaque lancement).
+# S'il est plus récent (catalogVersion) que la copie de l'utilisateur, on remplace la copie en gardant les prix saisis.
+$BundledDb = @((Join-Path $ScriptDir 'composants-origine.json'), (Join-Path $ScriptDir 'composants.json')) | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($BundledDb -and (Test-Path $DbPath) -and ([IO.Path]::GetFullPath($BundledDb) -ne [IO.Path]::GetFullPath($DbPath))) {
+    try {
+        $oldDb = Get-Content -Path $DbPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $newDb = Get-Content -Path $BundledDb -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ([int]$newDb.catalogVersion -gt [int]$oldDb.catalogVersion) {
+            $prices = @{}
+            foreach ($cat in 'cpus', 'motherboards', 'ram', 'gpus', 'storage', 'psus', 'cases', 'coolers') {
+                foreach ($x in @($oldDb.$cat)) { if ($x -and $x.id) { $prices["$cat|$($x.id)"] = $x.price } }
+            }
+            foreach ($cat in 'cpus', 'motherboards', 'ram', 'gpus', 'storage', 'psus', 'cases', 'coolers') {
+                foreach ($x in @($newDb.$cat)) { if ($x -and $prices.ContainsKey("$cat|$($x.id)")) { $x.price = $prices["$cat|$($x.id)"] } }
+            }
+            Copy-Item -Path $DbPath -Destination "$DbPath.v$([int]$oldDb.catalogVersion).bak" -Force -ErrorAction SilentlyContinue
+            [IO.File]::WriteAllText($DbPath, ($newDb | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding $false))
+        }
+    } catch { }
+}
 $script:Db = $null
 try { $script:Db = Get-Content -Path $DbPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
 
@@ -1258,6 +1278,8 @@ function Test-Build {
     else { Add-Check 'Critique' "Mémoire incompatible : la carte mère accepte la $($mb.ramType), le kit choisi est en $($ram.type)." }
     if ([int]$ram.modules -gt [int]$mb.ramSlots) { Add-Check 'Critique' "Le kit a $($ram.modules) barrettes mais la carte mère n'a que $($mb.ramSlots) emplacements." }
     if ([int]$ram.capacity -gt [int]$mb.maxRam) { Add-Check 'Critique' "Capacité $($ram.capacity) Go supérieure au maximum de la carte mère ($($mb.maxRam) Go)." }
+    if ($ram.type -eq 'DDR5' -and [int]$ram.modules -ge 4) { Add-Check 'Avertissement' "4 barrettes DDR5 : la fréquence baisse souvent fortement (souvent 4800 à 5200 MT/s au lieu de $($ram.speed)). Préférer 2 barrettes de plus grande capacité." }
+    elseif ($ram.type -eq 'DDR5' -and [int]$mb.ramSlots -ge 4 -and [int]$ram.modules -eq 2) { Add-Check 'Info' 'Pour ajouter de la mémoire plus tard, préférer remplacer le kit plutôt qu''ajouter 2 barrettes : avec 4 barrettes DDR5, la fréquence baisse.' }
     if ($ram.type -eq 'DDR5' -and [int]$ram.speed -gt 6000 -and $cpu.brand -eq 'AMD') { Add-Check 'Info' 'Sur AMD Ryzen, 6000 MT/s est le meilleur compromis ; au-delà, le gain est faible.' }
     if ($ram.type -ne 'DDR5' -or [int]$ram.speed -gt 4800) { Add-Check 'Info' "Penser à activer le profil XMP/EXPO dans le BIOS pour obtenir $($ram.speed) MT/s." }
 
@@ -1271,7 +1293,25 @@ function Test-Build {
         elseif ($margin -lt 30) { Add-Check 'Avertissement' "Carte graphique ($($gpu.length) mm) juste pour le boîtier (max $($case.maxGpu) mm) : la longueur varie selon la marque, vérifier la fiche du modèle exact." }
         else { Add-Check 'OK' "Carte graphique (~$($gpu.length) mm) compatible avec le boîtier (max $($case.maxGpu) mm)." }
         if ([double]$gpu.score -gt [double]$cpu.game * 1.4) { Add-Check 'Avertissement' 'Le processeur risque de limiter cette carte graphique (goulot d''étranglement) : choisir un processeur plus performant en jeu.' }
-        if ([int]$gpu.power -ge 250 -and -not $psu.atx3) { Add-Check 'Avertissement' 'Carte graphique gourmande : une alimentation ATX 3.x avec câble 12V-2x6 natif est recommandée.' }
+        if ([int]$gpu.power -ge 250 -and -not $psu.atx3 -and -not $gpu.c12v) { Add-Check 'Info' 'Carte graphique gourmande : une alimentation ATX 3.x encaisse mieux les pics de consommation brefs de ces cartes.' }
+        # Épaisseur (nombre d'emplacements)
+        if ($null -ne $gpu.slots -and $null -ne $case.maxGpuSlots) {
+            if ([int]$gpu.slots -gt [int]$case.maxGpuSlots) { Add-Check 'Critique' "Carte graphique trop épaisse : les modèles courants occupent $($gpu.slots) emplacements, le boîtier en accepte $($case.maxGpuSlots) au maximum. Choisir un modèle plus fin (vérifier la fiche) ou un autre boîtier." }
+            elseif ([int]$gpu.slots -eq [int]$case.maxGpuSlots -and @($case.formFactors) -notcontains 'ATX') { Add-Check 'Avertissement' "Petit boîtier : l'épaisseur de la carte graphique ($($gpu.slots) emplacements) est à la limite, vérifier l'épaisseur exacte du modèle (en mm) sur sa fiche." }
+        }
+        # Connecteurs d'alimentation de la carte graphique
+        if ($null -ne $gpu.pcie8 -and $null -ne $psu.pcie8) {
+            $need8 = [int]$gpu.pcie8; $have8 = [int]$psu.pcie8
+            if ($gpu.c12v) {
+                if ($psu.c12v) { Add-Check 'OK' 'Connecteur 12V-2x6 (16 broches) natif sur l''alimentation pour la carte graphique.' }
+                elseif ($have8 -ge $need8) { Add-Check 'Avertissement' "Cette carte graphique utilise un connecteur 12V-2x6 (16 broches) : l'alimentation n'en a pas, il faudra l'adaptateur fourni avec la carte ($need8 câbles PCIe 8 broches, l'alimentation en a $have8). Une alimentation ATX 3.x est préférable." }
+                else { Add-Check 'Critique' "Connecteurs insuffisants : la carte graphique demande un 12V-2x6 ou $need8 câbles PCIe 8 broches, l'alimentation n'a que $have8 câbles PCIe 8 broches." }
+            } elseif ($need8 -gt 0) {
+                if ($have8 -ge $need8) { Add-Check 'OK' "Connecteurs PCIe : $need8 × 8 broches nécessaires (selon le modèle), l'alimentation en a $have8." }
+                elseif ($psu.c12v -and ($have8 + 2) -ge $need8) { Add-Check 'Avertissement' "Connecteurs PCIe : $need8 × 8 broches nécessaires, l'alimentation en a $have8 + un 12V-2x6. Vérifier qu'un câble 12V-2x6 vers 2 × 8 broches est fourni avec l'alimentation." }
+                else { Add-Check 'Critique' "Connecteurs insuffisants : la carte graphique demande $need8 câbles PCIe 8 broches, l'alimentation n'en a que $have8." }
+            }
+        }
     }
 
     # Boîtier
@@ -1291,6 +1331,14 @@ function Test-Build {
         if ([int]$cool.tdpMax -ge [int]$cpu.tdp) { Add-Check 'OK' "Capacité de refroidissement suffisante ($($cool.tdpMax) W pour $($cpu.tdp) W)." }
         else { Add-Check 'Avertissement' "Refroidissement sous-dimensionné : $($cool.tdpMax) W pour un processeur de $($cpu.tdp) W (bruit, baisse de fréquence)." }
         if ([int]$cool.height -gt 0 -and [int]$cool.height -gt [int]$case.maxCooler) { Add-Check 'Critique' "Ventirad trop haut : $($cool.height) mm pour $($case.maxCooler) mm maximum dans le boîtier." }
+        elseif ([int]$cool.height -gt 0 -and ([int]$case.maxCooler - [int]$cool.height) -lt 5) { Add-Check 'Avertissement' "Ventirad ($($cool.height) mm) à la limite du boîtier ($($case.maxCooler) mm maximum)." }
+        # Dégagement mémoire sous le ventirad (ramMax : 0 = aucune limite, vide = non publié)
+        if ([int]$cool.height -gt 0) {
+            if ($null -eq $cool.ramMax) { Add-Check 'Info' "Dégagement mémoire du ventirad non publié par le fabricant : avec des barrettes hautes$(if ($ram.height) { " ($($ram.height) mm)" }), vérifier qu'elles passent sous le ventilateur." }
+            elseif ([int]$cool.ramMax -gt 0 -and $ram.height -and [double]$ram.height -gt [double]$cool.ramMax) {
+                Add-Check 'Avertissement' "Barrettes de $($ram.height) mm pour $($cool.ramMax) mm de dégagement sous le ventirad : remonter le ventilateur avant (le ventirad devient plus haut) ou choisir une mémoire plus basse."
+            } elseif ([int]$cool.ramMax -gt 0 -and $ram.height) { Add-Check 'OK' "Mémoire ($($ram.height) mm) compatible avec le dégagement du ventirad ($($cool.ramMax) mm)." }
+        }
         if ([int]$cool.rad -gt 0) {
             if ([int]$case.rad -ge [int]$cool.rad) { Add-Check 'OK' "Radiateur $($cool.rad) mm compatible avec le boîtier (jusqu'à $($case.rad) mm)." }
             else { Add-Check 'Critique' "Radiateur de $($cool.rad) mm trop grand : le boîtier accepte au maximum $(if ([int]$case.rad -gt 0) { "$($case.rad) mm" } else { 'aucun watercooling AIO' })." }
@@ -1302,12 +1350,19 @@ function Test-Build {
     elseif ($ssd.interface -eq 'NVMe') {
         if ([int]$mb.m2 -ge 1) { Add-Check 'OK' "SSD NVMe : la carte mère a $($mb.m2) emplacement(s) M.2." }
         else { Add-Check 'Critique' 'La carte mère n''a pas d''emplacement M.2 pour le SSD NVMe.' }
-    } else { Add-Check 'OK' 'SSD SATA : prévoir un câble SATA (fourni avec la carte mère).' }
+    } else {
+        if ($null -ne $mb.sata -and [int]$mb.sata -eq 0) { Add-Check 'Critique' 'La carte mère n''a aucun port SATA pour ce disque.' }
+        else { Add-Check 'OK' "Disque SATA : prévoir un câble SATA (fourni avec la carte mère)$(if ($mb.sata) { ", $($mb.sata) ports SATA disponibles" })." }
+    }
+    if ($mb.note) { Add-Check 'Info' "Carte mère : $($mb.note)" }
 
     # Alimentation
     if (@($case.psu) -contains $psu.format) { Add-Check 'OK' "Alimentation au format $($psu.format) acceptée par le boîtier." }
     elseif ($psu.format -eq 'SFX') { Add-Check 'Info' 'Alimentation SFX dans un boîtier ATX : prévoir un adaptateur SFX vers ATX (souvent fourni).' }
     else { Add-Check 'Critique' "Le boîtier n'accepte qu'une alimentation $(@($case.psu) -join ' ou ') : l'alimentation ATX choisie ne rentre pas." }
+    if ($psu.length -and $case.maxPsu -and [int]$psu.length -gt [int]$case.maxPsu) { Add-Check 'Critique' "Alimentation trop longue : $($psu.length) mm pour $($case.maxPsu) mm maximum dans le boîtier." }
+    elseif ($psu.length -and $case.maxPsu -and ([int]$case.maxPsu - [int]$psu.length) -lt 20 -and $psu.format -eq 'ATX') { Add-Check 'Avertissement' "Alimentation de $($psu.length) mm pour $($case.maxPsu) mm maximum : peu de place pour les câbles modulaires." }
+    if ($case.note) { Add-Check 'Info' "Boîtier : $($case.note)" }
     $pw = Get-BuildPower $cpu $gpu
     if ([int]$psu.watts -ge $pw.Recommended) { Add-Check 'OK' "Alimentation $($psu.watts) W suffisante (consommation max estimée $($pw.Need) W, conseillé $($pw.Recommended) W)." }
     elseif ([int]$psu.watts -ge [int]($pw.Need * 1.1)) { Add-Check 'Avertissement' "Alimentation $($psu.watts) W un peu juste (conseillé : $($pw.Recommended) W pour $($pw.Need) W estimés)." }
@@ -1361,7 +1416,7 @@ function New-Builds {
         foreach ($gpu in $gpuOptions) {
             $cool = $coolBase
             $coolH = if ($cool.id -eq 'stock') { 60 } else { [int]$cool.height }
-            $case = Select-Cheapest $db.cases { param($c) (@($c.formFactors) -contains $mb.formFactor) -and [int]$c.maxGpu -ge ([int]$gpu.length + 10) -and [int]$c.maxCooler -ge $coolH }
+            $case = Select-Cheapest $db.cases { param($c) (@($c.formFactors) -contains $mb.formFactor) -and [int]$c.maxGpu -ge ([int]$gpu.length + 10) -and [int]$c.maxCooler -ge $coolH -and ($null -eq $gpu.slots -or $null -eq $c.maxGpuSlots -or [int]$gpu.slots -le [int]$c.maxGpuSlots) }
             if (-not $case -and $mb.formFactor -eq 'ITX') {
                 $lp = Select-Cheapest $db.coolers { param($k) (@($k.sockets) -contains $cpu.socket) -and [int]$k.height -gt 0 -and [int]$k.height -le 77 -and [int]$k.tdpMax -ge [int]$cpu.tdp }
                 if ($lp) {
@@ -1372,7 +1427,8 @@ function New-Builds {
             if (-not $case) { continue }
             $pw = Get-BuildPower $cpu $gpu
             $needAtx3 = [int]$gpu.power -ge 250
-            $psu = Select-Cheapest $db.psus { param($p) [int]$p.watts -ge $pw.Recommended -and (@($case.psu) -contains $p.format) -and (-not $needAtx3 -or $p.atx3) }
+            $psu = Select-Cheapest $db.psus { param($p) [int]$p.watts -ge $pw.Recommended -and (@($case.psu) -contains $p.format) -and (-not $needAtx3 -or $p.atx3) -and
+                (-not $case.maxPsu -or -not $p.length -or [int]$p.length -le [int]$case.maxPsu) -and ($null -eq $gpu.pcie8 -or $null -eq $p.pcie8 -or [int]$p.pcie8 -ge [int]$gpu.pcie8 -or ($p.c12v -and $gpu.c12v)) }
             if (-not $psu) { continue }
             $b = @{ cpu = $cpu; mb = $mb; ram = $ram; gpu = $gpu; ssd = $ssd; psu = $psu; case = $case; cooler = $cool }
             $b.total = Get-BuildTotal $b
@@ -1605,44 +1661,53 @@ function New-Builds {
                   <TextBlock Text="Composants (modifiables, la compatibilité est revérifiée à chaque changement) :" Margin="0,10,0,4" Foreground="#475569" TextWrapping="Wrap"/>
                   <CheckBox x:Name="ChkCompatOnly" IsChecked="True" Margin="0,8,0,4" Content="Ne proposer que les pièces compatibles avec celles déjà choisies"/>
                   <Grid>
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="115"/><ColumnDefinition Width="*"/><ColumnDefinition Width="72"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="115"/><ColumnDefinition Width="*"/><ColumnDefinition Width="72"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                     <Grid.RowDefinitions>
                       <RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/>
                     </Grid.RowDefinitions>
                     <TextBlock Grid.Row="0" Grid.Column="2" Text="Prix (€)" Foreground="#475569" Margin="6,0,0,0"/>
                     <TextBlock Grid.Row="0" Grid.Column="3" Text="Prix du jour" Foreground="#475569" Margin="6,0,0,0"/>
+                    <TextBlock Grid.Row="0" Grid.Column="4" Text="Constructeur" Foreground="#475569" Margin="6,0,0,0"/>
                     <TextBlock Grid.Row="1" Text="Processeur" Style="{StaticResource Label}"/>
                     <ComboBox Grid.Row="1" Grid.Column="1" x:Name="CmbCpu" DisplayMemberPath="Label"/>
                     <TextBox Grid.Row="1" Grid.Column="2" x:Name="TxtP_cpu" HorizontalContentAlignment="Right" ToolTip="Prix relevé en euros (modifiable)"/>
                     <Button Grid.Row="1" Grid.Column="3" x:Name="BtnQ_cpu" Content="Idealo" Padding="9,3" Background="#EA580C" ToolTip="Voir le prix du jour sur Idealo"/>
+                    <Button Grid.Row="1" Grid.Column="4" x:Name="BtnF_cpu" Content="Fiche" Padding="9,3" Margin="4,2,0,2" Background="#0F766E" ToolTip="Fiche constructeur : caractéristiques officielles sur le site du fabricant"/>
                     <TextBlock Grid.Row="2" Text="Carte mère" Style="{StaticResource Label}"/>
                     <ComboBox Grid.Row="2" Grid.Column="1" x:Name="CmbMb" DisplayMemberPath="Label"/>
                     <TextBox Grid.Row="2" Grid.Column="2" x:Name="TxtP_mb" HorizontalContentAlignment="Right" ToolTip="Prix relevé en euros (modifiable)"/>
                     <Button Grid.Row="2" Grid.Column="3" x:Name="BtnQ_mb" Content="Idealo" Padding="9,3" Background="#EA580C" ToolTip="Voir le prix du jour sur Idealo"/>
+                    <Button Grid.Row="2" Grid.Column="4" x:Name="BtnF_mb" Content="Fiche" Padding="9,3" Margin="4,2,0,2" Background="#0F766E" ToolTip="Fiche constructeur : caractéristiques officielles sur le site du fabricant"/>
                     <TextBlock Grid.Row="3" Text="Mémoire" Style="{StaticResource Label}"/>
                     <ComboBox Grid.Row="3" Grid.Column="1" x:Name="CmbRam" DisplayMemberPath="Label"/>
                     <TextBox Grid.Row="3" Grid.Column="2" x:Name="TxtP_ram" HorizontalContentAlignment="Right" ToolTip="Prix relevé en euros (modifiable)"/>
                     <Button Grid.Row="3" Grid.Column="3" x:Name="BtnQ_ram" Content="Idealo" Padding="9,3" Background="#EA580C" ToolTip="Voir le prix du jour sur Idealo"/>
+                    <Button Grid.Row="3" Grid.Column="4" x:Name="BtnF_ram" Content="Fiche" Padding="9,3" Margin="4,2,0,2" Background="#0F766E" ToolTip="Fiche constructeur : caractéristiques officielles sur le site du fabricant"/>
                     <TextBlock Grid.Row="4" Text="Carte graphique" Style="{StaticResource Label}"/>
                     <ComboBox Grid.Row="4" Grid.Column="1" x:Name="CmbGpu" DisplayMemberPath="Label"/>
                     <TextBox Grid.Row="4" Grid.Column="2" x:Name="TxtP_gpu" HorizontalContentAlignment="Right" ToolTip="Prix relevé en euros (modifiable)"/>
                     <Button Grid.Row="4" Grid.Column="3" x:Name="BtnQ_gpu" Content="Idealo" Padding="9,3" Background="#EA580C" ToolTip="Voir le prix du jour sur Idealo"/>
+                    <Button Grid.Row="4" Grid.Column="4" x:Name="BtnF_gpu" Content="Fiche" Padding="9,3" Margin="4,2,0,2" Background="#0F766E" ToolTip="Fiche constructeur : caractéristiques officielles sur le site du fabricant"/>
                     <TextBlock Grid.Row="5" Text="Stockage" Style="{StaticResource Label}"/>
                     <ComboBox Grid.Row="5" Grid.Column="1" x:Name="CmbSsd" DisplayMemberPath="Label"/>
                     <TextBox Grid.Row="5" Grid.Column="2" x:Name="TxtP_ssd" HorizontalContentAlignment="Right" ToolTip="Prix relevé en euros (modifiable)"/>
                     <Button Grid.Row="5" Grid.Column="3" x:Name="BtnQ_ssd" Content="Idealo" Padding="9,3" Background="#EA580C" ToolTip="Voir le prix du jour sur Idealo"/>
+                    <Button Grid.Row="5" Grid.Column="4" x:Name="BtnF_ssd" Content="Fiche" Padding="9,3" Margin="4,2,0,2" Background="#0F766E" ToolTip="Fiche constructeur : caractéristiques officielles sur le site du fabricant"/>
                     <TextBlock Grid.Row="6" Text="Alimentation" Style="{StaticResource Label}"/>
                     <ComboBox Grid.Row="6" Grid.Column="1" x:Name="CmbPsu" DisplayMemberPath="Label"/>
                     <TextBox Grid.Row="6" Grid.Column="2" x:Name="TxtP_psu" HorizontalContentAlignment="Right" ToolTip="Prix relevé en euros (modifiable)"/>
                     <Button Grid.Row="6" Grid.Column="3" x:Name="BtnQ_psu" Content="Idealo" Padding="9,3" Background="#EA580C" ToolTip="Voir le prix du jour sur Idealo"/>
+                    <Button Grid.Row="6" Grid.Column="4" x:Name="BtnF_psu" Content="Fiche" Padding="9,3" Margin="4,2,0,2" Background="#0F766E" ToolTip="Fiche constructeur : caractéristiques officielles sur le site du fabricant"/>
                     <TextBlock Grid.Row="7" Text="Boîtier" Style="{StaticResource Label}"/>
                     <ComboBox Grid.Row="7" Grid.Column="1" x:Name="CmbCase" DisplayMemberPath="Label"/>
                     <TextBox Grid.Row="7" Grid.Column="2" x:Name="TxtP_case" HorizontalContentAlignment="Right" ToolTip="Prix relevé en euros (modifiable)"/>
                     <Button Grid.Row="7" Grid.Column="3" x:Name="BtnQ_case" Content="Idealo" Padding="9,3" Background="#EA580C" ToolTip="Voir le prix du jour sur Idealo"/>
+                    <Button Grid.Row="7" Grid.Column="4" x:Name="BtnF_case" Content="Fiche" Padding="9,3" Margin="4,2,0,2" Background="#0F766E" ToolTip="Fiche constructeur : caractéristiques officielles sur le site du fabricant"/>
                     <TextBlock Grid.Row="8" Text="Refroidissement" Style="{StaticResource Label}"/>
                     <ComboBox Grid.Row="8" Grid.Column="1" x:Name="CmbCooler" DisplayMemberPath="Label"/>
                     <TextBox Grid.Row="8" Grid.Column="2" x:Name="TxtP_cooler" HorizontalContentAlignment="Right" ToolTip="Prix relevé en euros (modifiable)"/>
                     <Button Grid.Row="8" Grid.Column="3" x:Name="BtnQ_cooler" Content="Idealo" Padding="9,3" Background="#EA580C" ToolTip="Voir le prix du jour sur Idealo"/>
+                    <Button Grid.Row="8" Grid.Column="4" x:Name="BtnF_cooler" Content="Fiche" Padding="9,3" Margin="4,2,0,2" Background="#0F766E" ToolTip="Fiche constructeur : caractéristiques officielles sur le site du fabricant"/>
                   </Grid>
                   <TextBlock x:Name="TxtTotal" FontSize="20" FontWeight="SemiBold" Margin="0,12,0,2"/>
                   <TextBlock x:Name="TxtBuildInfo" Foreground="#475569" TextWrapping="Wrap"/>
@@ -2212,14 +2277,14 @@ $script:Proposals = @()
 $script:DbDirty = $false
 # Ordre de traitement : chaque pièce est filtrée selon celles qui la précèdent.
 $PartDefs = [ordered]@{
-    cpu    = @{ Combo = 'CmbCpu';    Price = 'TxtP_cpu';    Btn = 'BtnQ_cpu';    Fmt = { param($x) "$($x.name)  ·  $($x.socket)  ·  $($x.price) €" } }
-    mb     = @{ Combo = 'CmbMb';     Price = 'TxtP_mb';     Btn = 'BtnQ_mb';     Fmt = { param($x) "$($x.name)  ·  $($x.socket) $($x.ramType) $($x.formFactor)$(if ($x.wifi) { ' Wi-Fi' })  ·  $($x.price) €" } }
-    ram    = @{ Combo = 'CmbRam';    Price = 'TxtP_ram';    Btn = 'BtnQ_ram';    Fmt = { param($x) "$($x.name)  ·  $($x.price) €" } }
-    cooler = @{ Combo = 'CmbCooler'; Price = 'TxtP_cooler'; Btn = 'BtnQ_cooler'; Fmt = { param($x) if ($x.id -eq 'stock') { $x.name } else { "$($x.name)  ·  $($x.tdpMax) W  ·  $($x.price) €" } } }
-    gpu    = @{ Combo = 'CmbGpu';    Price = 'TxtP_gpu';    Btn = 'BtnQ_gpu';    Fmt = { param($x) if ($x.id -eq 'none') { $x.name } else { "$($x.name)  ·  ~$($x.length) mm  ·  $($x.price) €" } } }
-    ssd    = @{ Combo = 'CmbSsd';    Price = 'TxtP_ssd';    Btn = 'BtnQ_ssd';    Fmt = { param($x) "$($x.name)  ·  $($x.price) €" } }
-    case   = @{ Combo = 'CmbCase';   Price = 'TxtP_case';   Btn = 'BtnQ_case';   Fmt = { param($x) "$($x.name)  ·  GPU max $($x.maxGpu) mm  ·  $($x.price) €" } }
-    psu    = @{ Combo = 'CmbPsu';    Price = 'TxtP_psu';    Btn = 'BtnQ_psu';    Fmt = { param($x) "$($x.name)  ·  $($x.price) €" } }
+    cpu    = @{ Combo = 'CmbCpu';    Price = 'TxtP_cpu';    Btn = 'BtnQ_cpu'; Fiche = 'BtnF_cpu';    Fmt = { param($x) "$($x.name)  ·  $($x.socket)  ·  $($x.price) €" } }
+    mb     = @{ Combo = 'CmbMb';     Price = 'TxtP_mb';     Btn = 'BtnQ_mb'; Fiche = 'BtnF_mb';     Fmt = { param($x) "$($x.name)  ·  $($x.socket) $($x.ramType) $($x.formFactor)$(if ($x.wifi) { ' Wi-Fi' })  ·  $($x.price) €" } }
+    ram    = @{ Combo = 'CmbRam';    Price = 'TxtP_ram';    Btn = 'BtnQ_ram'; Fiche = 'BtnF_ram';    Fmt = { param($x) "$($x.name)  ·  $($x.price) €" } }
+    cooler = @{ Combo = 'CmbCooler'; Price = 'TxtP_cooler'; Btn = 'BtnQ_cooler'; Fiche = 'BtnF_cooler'; Fmt = { param($x) if ($x.id -eq 'stock') { $x.name } else { "$($x.name)  ·  $($x.tdpMax) W  ·  $($x.price) €" } } }
+    gpu    = @{ Combo = 'CmbGpu';    Price = 'TxtP_gpu';    Btn = 'BtnQ_gpu'; Fiche = 'BtnF_gpu';    Fmt = { param($x) if ($x.id -eq 'none') { $x.name } else { "$($x.name)  ·  ~$($x.length) mm  ·  $($x.price) €" } } }
+    ssd    = @{ Combo = 'CmbSsd';    Price = 'TxtP_ssd';    Btn = 'BtnQ_ssd'; Fiche = 'BtnF_ssd';    Fmt = { param($x) "$($x.name)  ·  $($x.price) €" } }
+    case   = @{ Combo = 'CmbCase';   Price = 'TxtP_case';   Btn = 'BtnQ_case'; Fiche = 'BtnF_case';   Fmt = { param($x) "$($x.name)  ·  GPU max $($x.maxGpu) mm  ·  $($x.price) €" } }
+    psu    = @{ Combo = 'CmbPsu';    Price = 'TxtP_psu';    Btn = 'BtnQ_psu'; Fiche = 'BtnF_psu';    Fmt = { param($x) "$($x.name)  ·  $($x.price) €" } }
 }
 $PartFilters = @{
     mb     = { param($x, $b) -not $b.cpu -or ($x.socket -eq $b.cpu.socket -and (@($b.cpu.ramTypes) -contains $x.ramType)) }
@@ -2227,8 +2292,10 @@ $PartFilters = @{
     cooler = { param($x, $b) if ($x.id -eq 'stock') { -not $b.cpu -or [bool]$b.cpu.cooler } else { -not $b.cpu -or (@($x.sockets) -contains $b.cpu.socket) } }
     gpu    = { param($x, $b) $x.id -ne 'none' -or -not $b.cpu -or [bool]$b.cpu.igpu }
     case   = { param($x, $b) (-not $b.mb -or (@($x.formFactors) -contains $b.mb.formFactor)) -and (-not $b.gpu -or [int]$x.maxGpu -ge [int]$b.gpu.length) -and
-                             (-not $b.cooler -or $b.cooler.id -eq 'stock' -or [int]$x.maxCooler -ge [int]$b.cooler.height) -and (-not $b.cooler -or [int]$b.cooler.rad -eq 0 -or [int]$x.rad -ge [int]$b.cooler.rad) }
-    psu    = { param($x, $b) -not $b.case -or (@($b.case.psu) -contains $x.format) }
+                             (-not $b.cooler -or $b.cooler.id -eq 'stock' -or [int]$x.maxCooler -ge [int]$b.cooler.height) -and (-not $b.cooler -or [int]$b.cooler.rad -eq 0 -or [int]$x.rad -ge [int]$b.cooler.rad) -and
+                             (-not $b.gpu -or $null -eq $b.gpu.slots -or $null -eq $x.maxGpuSlots -or [int]$b.gpu.slots -le [int]$x.maxGpuSlots) }
+    psu    = { param($x, $b) (-not $b.case -or (@($b.case.psu) -contains $x.format)) -and (-not $b.case -or -not $b.case.maxPsu -or -not $x.length -or [int]$x.length -le [int]$b.case.maxPsu) -and
+                             (-not $b.gpu -or $null -eq $b.gpu.pcie8 -or $null -eq $x.pcie8 -or [int]$x.pcie8 -ge [int]$b.gpu.pcie8 -or ($x.c12v -and ($b.gpu.c12v -or ([int]$x.pcie8 + 2) -ge [int]$b.gpu.pcie8))) }
 }
 
 function Get-SourceList {
@@ -2281,6 +2348,7 @@ function Update-ComboLists {
             $Ui[$def.Price].Text = if ($editable) { "$($b[$k].price)" } else { '' }
             $Ui[$def.Price].IsEnabled = $editable
             $Ui[$def.Btn].IsEnabled = $editable
+            $Ui[$def.Fiche].IsEnabled = $editable
         }
     } finally { $script:Suppress = $false }
     Update-BuildView
@@ -2294,6 +2362,28 @@ function Open-PriceSearch {
     $q = if ($Item.q) { $Item.q } else { $Item.name }
     $tpl = if ($script:Db.priceSearchUrl) { [string]$script:Db.priceSearchUrl } else { 'https://www.idealo.fr/prechcat.html?q={q}' }
     Start-Process ($tpl.Replace('{q}', [uri]::EscapeDataString($q)))
+}
+
+# Site officiel de chaque fabricant (repli quand le catalogue n'a pas de lien direct)
+$MakerSites = [ordered]@{
+    'AMD' = 'amd.com'; 'Intel' = 'intel.com'; 'NVIDIA' = 'nvidia.com'; 'MSI' = 'msi.com'; 'ASUS' = 'asus.com'; 'Gigabyte' = 'gigabyte.com'
+    'ASRock' = 'asrock.com'; 'Kingston' = 'kingston.com'; 'Corsair' = 'corsair.com'; 'G.Skill' = 'gskill.com'; 'Crucial' = 'crucial.com'
+    'WD' = 'westerndigital.com'; 'Samsung' = 'samsung.com'; 'Lexar' = 'lexar.com'; 'Seagate' = 'seagate.com'; 'be quiet!' = 'bequiet.com'
+    'Seasonic' = 'seasonic.com'; 'Cooler Master' = 'coolermaster.com'; 'Montech' = 'montechpc.com'; 'Fractal' = 'fractal-design.com'
+    'Phanteks' = 'phanteks.com'; 'NZXT' = 'nzxt.com'; 'Lian Li' = 'lian-li.com'; 'Thermalright' = 'thermalright.com'; 'Arctic' = 'arctic.de'
+    'DeepCool' = 'deepcool.com'; 'Noctua' = 'noctua.at'
+}
+function Open-MakerPage {
+    param($Item)
+    if (-not $Item -or $Item.id -in 'stock', 'none') { return }
+    $url = [string]$Item.url
+    if (-not ($url -match '^https://')) {
+        $site = $null
+        foreach ($m in $MakerSites.Keys) { if ($Item.name -like "$m *") { $site = $MakerSites[$m]; break } }
+        $q = if ($site) { "site:$site $($Item.name)" } else { "$($Item.name) caractéristiques fabricant" }
+        $url = 'https://www.google.com/search?q=' + [uri]::EscapeDataString($q)
+    }
+    try { Start-Process $url } catch { [void][System.Windows.MessageBox]::Show("Impossible d'ouvrir la page : $url", $AppName) }
 }
 
 function Save-Db {
@@ -2339,6 +2429,8 @@ function Initialize-Builder {
         })
         $btn = $Ui[$def.Btn]; $btn.Tag = $k
         $btn.Add_Click({ param($s, $e) $sel = $Ui[$PartDefs[$s.Tag].Combo].SelectedItem; if ($sel) { Open-PriceSearch $sel.Item } })
+        $fb = $Ui[$def.Fiche]; $fb.Tag = $k
+        $fb.Add_Click({ param($s, $e) $sel = $Ui[$PartDefs[$s.Tag].Combo].SelectedItem; if ($sel) { Open-MakerPage $sel.Item } })
     }
     $Ui.ChkCompatOnly.Add_Click({ Update-ComboLists })
     $Ui.BtnSavePrices.Add_Click({ [void](Save-Db) })

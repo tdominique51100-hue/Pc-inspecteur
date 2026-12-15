@@ -17,8 +17,8 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyDescription("Diagnostic matériel, compatibilité, journaux, pilotes et configurateur PC")]
 [assembly: AssemblyProduct("PC Inspecteur")]
 [assembly: AssemblyCopyright("PC Inspecteur")]
-[assembly: AssemblyVersion("1.5.0.0")]
-[assembly: AssemblyFileVersion("1.5.0.0")]
+[assembly: AssemblyVersion("1.6.0.0")]
+[assembly: AssemblyFileVersion("1.6.0.0")]
 
 static class Program
 {
@@ -67,6 +67,8 @@ static class Program
             string data = PortableDataDir(Path.GetDirectoryName(exePath), local) ?? local;
             Directory.CreateDirectory(data);
             Extract("composants.json", Path.Combine(data, "composants.json"), false);
+            // Catalogue d'origine de cette version : le script s'en sert pour mettre à jour la copie de l'utilisateur (prix conservés).
+            try { Extract("composants.json", Path.Combine(local, "composants-origine.json"), true); } catch (Exception) { }
 
             string code;
             using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("PCInspecteur.ps1"))

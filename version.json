@@ -1,5 +1,5 @@
 {
-  "version": "1.5",
-  "sha256": "a888f4fc724ac475791ebb71da88b9dfdda4c0a32de282705d525f74da448189",
-  "notes": "Nouvel onglet « Codes erreur » : coller un code (Windows, écran bleu, Code 43, événement, MySQL…) ou un journal entier pour obtenir l'explication et la solution."
+  "version": "1.6",
+  "sha256": "9813c174b73846c4ab4219d2473fa611189659aab33dc82bf544c5ff8769925b",
+  "notes": "Configurateur : catalogue vérifié sur les fiches des fabricants (25 corrections), bouton « Fiche » vers la page officielle de chaque pièce, nouveaux contrôles (épaisseur et connecteurs de la carte graphique, hauteur des barrettes sous le ventirad, longueur de l'alimentation, ports SATA, 4 barrettes DDR5). Vos prix saisis sont conservés."
 }
